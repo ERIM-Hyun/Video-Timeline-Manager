@@ -8,3 +8,6 @@ config.json
 ~$*.xlsx
 __pycache__/
 *.pyc
+# 내 저장 폴더(공유받은 폴더용)와 기본 백업 폴더 제안 위치
+data/
+backup/

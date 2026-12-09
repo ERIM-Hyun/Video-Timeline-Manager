@@ -1,7 +1,7 @@
 'use strict';
 /* 영상 타임라인 매니저 - 화면 로직 (서버 app.py 의 /api/* 와 통신) */
 
-const WEB_VERSION = '1.2.0 (2026-11-20)';   // 화면(웹 파일) 버전 — app.py의 APP_VERSION과 같아야 합니다
+const WEB_VERSION = '1.3.0 (2026-12-09)';   // 화면(웹 파일) 버전 — app.py의 APP_VERSION과 같아야 합니다
 const S = {
   lib: null, videos: [], errors: [], refs: { version: 1, videos: {} },
   selKey: null, selEntry: null, query: '', vq: '', zoom: null, only: false, onlyHit: true, scope: { text: true, kw: true, ref: true },
@@ -129,7 +129,8 @@ async function persist() {
 }
 
 /* 키워드 색상 */
-const kwColor = k => S.refs.keywordColors?.[normKw(k)] || '';
+const kwCtx = () => curVideo()?.pf || 'main';       // 지금 보는 영상이 속한 프로필 (프로필마다 키워드 색을 따로 저장)
+const kwColor = k => { const nk = normKw(k), c = kwCtx(); return (c !== 'main' && S.refs.pcolors?.[c]?.[nk]) || S.refs.keywordColors?.[nk] || ''; };
 function textOn(hex) {
   const n = parseInt(hex.slice(1), 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
   return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#1c2128' : '#ffffff';
@@ -326,14 +327,26 @@ const hidePaths = () => { try { return localStorage.getItem(HIDE_KEY) === '1'; }
 const showPath = p => hidePaths() ? HIDDEN_PATH : (p || '');
 function applyPathHide() {
   const el = $('#libpath'); if (!el) return;
-  el.textContent = showPath(S.lib?.root); el.title = hidePaths() ? '경로 숨기기 사용 중' : (S.lib?.root || '');
+  const n = (S.profiles || []).length;
+  el.textContent = n > 1 ? `프로필 ${n}개 연결됨` : showPath(S.lib?.root);
+  el.title = n > 1 ? S.profiles.map(p => `${p.name}${p.shared ? ' (공유받은 폴더)' : ''}: ${showPath(p.root)}`).join('\n') : (hidePaths() ? '경로 숨기기 사용 중' : (S.lib?.root || ''));
 }
+
+/* ---------- 프로필(연결한 폴더): 화면에서는 한 목록으로 보이고, 내 기본 프로필 밖의 경로는 @아이디/ 가 앞에 붙습니다 ---------- */
+const profById = id => (S.profiles || []).find(p => p.id === id);
+const multiProf = () => (S.profiles || []).length > 1;
+const nsOf = p => { const m = /^@([^/]+)(?:\/(.*))?$/.exec(String(p || '')); return m && profById(m[1]) ? { id: m[1], rel: m[2] || '' } : { id: 'main', rel: String(p || '') }; };
+const nsPre = id => id === 'main' ? '' : '@' + id + '/';
+const isSharedPath = p => !!profById(nsOf(p).id)?.shared;
+const dispWb = p => { const n = nsOf(p); return multiProf() ? `[${profById(n.id)?.name || n.id}] ${n.rel}` : n.rel; };
+const canEdit = (v, e) => !v.ro || !!e.own;                    // 공유받은 항목은 수정 불가, 내가 따로 쓴 항목만 수정 가능
+const roNote = '공유받은 폴더의 타임라인이라 수정할 수 없습니다. 새 타임라인을 추가하면 내 기록으로 따로 저장됩니다.';
 
 /* ---------- 불러오기 ---------- */
 async function loadAll(auto) {
   const [lib, refs] = await Promise.all([api('/api/library'), api('/api/refs')]);
-  S.lib = lib; S.refs = refs; S.stamp = lib.stamp;
-  S.videos = lib.files.flatMap(f => f.videos.map(v => ({ ...v, wb: f.path })));
+  S.lib = lib; S.refs = refs; S.stamp = lib.stamp; S.profiles = lib.profiles || [];
+  S.videos = lib.files.flatMap(f => f.videos.map(v => ({ ...v, wb: f.path, pf: f.profile || 'main', sh: !!f.shared })));
   S.errors = lib.files.filter(f => f.error);
   S.skipped = lib.files.reduce((a, f) => a + (f.skipped?.length || 0), 0);
   const stale = lib.version !== WEB_VERSION;
@@ -345,6 +358,7 @@ async function loadAll(auto) {
   if (stale) $('#stalebar').textContent = `⚠ 서버가 이전 버전(v${lib.version || '?'})으로 실행 중입니다. 상단 [종료]를 누르거나 검은 창을 닫은 뒤 run.bat을 다시 실행해 주세요.`;
   applyPathHide();
   if (!S.updChecked) { S.updChecked = true; checkUpdate(); }
+  if (lib.setupDone === false) openSetup();
   buildKwIndex(); computeHits(); computeOrphans(); updateDiagBadge(); $('#bmCount').textContent = bmCountText(); updateSummary(); renderSide(); renderKwBrowse();
   if (S.selKey && !curVideo()) { S.selKey = null; S.selEntry = null; }
   const v = curVideo();
@@ -372,7 +386,7 @@ function vItem(v, showWb) {
   const badge = q && h?.n ? `<span class="hc" title="${h.n}개 타임스탬프에서 단어 ${h.occ}회 일치">${h.n}</span>` : '';
   return `<div class="vi ${v.key === S.selKey ? 'on' : ''} ${q && !h?.n ? 'nohit' : ''}" data-key="${esc(v.key)}">${th}<div class="vtx">
     <div class="vd">${esc(v.dateText || '날짜 없음')}</div><div class="vt">${esc(v.title)}</div>
-    ${showWb ? `<div class="vw">${esc(v.wb)}</div>` : ''}</div>${badge}<button type="button" class="vmore" data-vm="${esc(v.key)}" title="영상 메뉴 (이름 변경 · 위치 이동 · 삭제)" aria-label="영상 메뉴" aria-haspopup="menu">⋯</button></div>`;
+    ${showWb ? `<div class="vw">${esc(dispWb(v.wb))}</div>` : ''}</div>${badge}${v.ro ? '<span class="rolk" title="공유받은 영상입니다 (읽기 전용). 새 타임라인을 추가하면 내 기록으로 따로 저장됩니다.">🔒</span>' : `<button type="button" class="vmore" data-vm="${esc(v.key)}" title="영상 메뉴 (이름 변경 · 위치 이동 · 삭제)" aria-label="영상 메뉴" aria-haspopup="menu">⋯</button>`}</div>`;
 }
 /* 폴더·엑셀 파일 아이콘(이모지) — 아이콘을 누르면 바꿀 수 있습니다 */
 const ICON_DEFAULT = { dir: '📁', file: '📒', video: '▶' };
@@ -382,11 +396,11 @@ function renderNode(node, prefix = '') {
   let h = '';
   for (const name of Object.keys(node.f).sort(cmp)) {
     const p = prefix + name;
-    h += `<details open><summary class="fold">${icoSpan('dir', p)} ${esc(name)}<button class="sbadd" data-newdoc="${esc(p)}" title="이 폴더에 새 엑셀 문서 만들기">＋</button></summary><div class="ind">${renderNode(node.f[name], p + '/')}</div></details>`;
+    h += `<details open><summary class="fold">${icoSpan('dir', p)} ${esc(name)}${isSharedPath(p) ? '' : `<button class="sbadd" data-newdoc="${esc(p)}" title="이 폴더에 새 엑셀 문서 만들기">＋</button>`}</summary><div class="ind">${renderNode(node.f[name], p + '/')}</div></details>`;
   }
   for (const name of Object.keys(node.w).sort(cmp)) {
     const vs = node.w[name].slice().sort(dateCmp), p = prefix + name;
-    h += `<details open><summary class="fold">${icoSpan('file', p)} ${esc(name.replace(/\.xlsx$/i, ''))}<span class="cnt">${vs.length}</span><button class="sbadd" data-addv="${esc(p)}" title="이 문서에 영상(시트) 추가">＋</button></summary><div class="ind">${vs.length ? vs.map(v => vItem(v, false)).join('') : '<div class="hint" style="padding:2px 8px">영상이 없습니다. ＋ 로 추가하세요.</div>'}</div></details>`;
+    h += `<details open><summary class="fold">${icoSpan('file', p)} ${esc(name.replace(/\.xlsx$/i, ''))}<span class="cnt">${vs.length}</span>${isSharedPath(p) ? '' : `<button class="sbadd" data-addv="${esc(p)}" title="이 문서에 영상(시트) 추가">＋</button>`}</summary><div class="ind">${vs.length ? vs.map(v => vItem(v, false)).join('') : '<div class="hint" style="padding:2px 8px">영상이 없습니다. ＋ 로 추가하세요.</div>'}</div></details>`;
   }
   return h;
 }
@@ -425,21 +439,26 @@ function renderSide() {
   if (S.mode === 'flat') {
     html = list.slice().sort(dateCmp).map(v => vItem(v, true)).join('');
   } else {
-    const root = { f: {}, w: {} };
-    for (const v of list) {
-      const parts = v.wb.split('/'); let n = root;
+    const roots = new Map(), rootOf = id => { if (!roots.has(id)) roots.set(id, { f: {}, w: {} }); return roots.get(id); };
+    const place = (wb, v) => {
+      const ns = nsOf(wb), parts = ns.rel.split('/'); let n = rootOf(ns.id);
       for (const p of parts.slice(0, -1)) n = (n.f[p] ??= { f: {}, w: {} });
-      (n.w[parts.at(-1)] ??= []).push(v);
-    }
+      const arr = (n.w[parts.at(-1)] ??= []); if (v) arr.push(v);
+    };
+    for (const v of list) place(v.wb, v);
     if (!q) for (const f of S.lib.files) {          // 영상이 아직 없는 새 문서도 보이게 (＋ 로 영상 추가)
       if (f.error || f.videos.length || /템플릿|template/i.test(f.path.split('/').at(-1))) continue;
-      const parts = f.path.split('/'); let n = root;
-      for (const p of parts.slice(0, -1)) n = (n.f[p] ??= { f: {}, w: {} });
-      n.w[parts.at(-1)] ??= [];
+      place(f.path, null);
     }
-    html = (q ? '' : `<div class="sbroot"><button class="btn sm" data-newdoc="">＋ 새 엑셀 문서</button> <button class="btn sm" data-import="1" title="다른 사람이 만든 엑셀에서 타임라인(시간·내용·키워드)을 골라 가져옵니다">📥 다른 엑셀 불러오기</button></div>`) + renderNode(root);
+    const profTree = () => (S.profiles || []).map(p => {
+      const node = rootOf(p.id);
+      if (q && !Object.keys(node.f).length && !Object.keys(node.w).length) return '';
+      const pre = nsPre(p.id);
+      return `<details open class="profbox"><summary class="fold prof">${p.shared ? '🔗' : '👤'} ${esc(p.name)}${p.shared ? '<span class="robadge" title="공유받은 폴더: 읽기 전용으로만 사용합니다">공유받은 폴더</span>' : ''}${p.missing ? '<span class="robadge warn" title="폴더를 찾을 수 없습니다. 드라이브 연결을 확인하세요">연결 안 됨</span>' : ''}${p.shared ? '' : `<button class="sbadd" data-newdoc="${p.id === 'main' ? '' : '@' + p.id}" title="이 프로필에 새 엑셀 문서 만들기">＋</button>`}</summary><div class="ind">${renderNode(node, pre) || '<div class="hint" style="padding:2px 8px">영상이 없습니다.</div>'}</div></details>`;
+    }).join('');
+    html = (q ? '' : `<div class="sbroot"><button class="btn sm" data-newdoc="">＋ 새 엑셀 문서</button> <button class="btn sm" data-import="1" title="다른 사람이 만든 엑셀에서 타임라인(시간·내용·키워드)을 골라 가져옵니다">📥 다른 엑셀 불러오기</button></div>`) + (multiProf() ? profTree() : renderNode(rootOf('main')));
   }
-  if (S.errors.length) html += `<div class="sideerr">${S.errors.map(f => `⚠ ${esc(f.path)}<br>${esc(f.error)}`).join('<hr>')}</div>`;
+  if (S.errors.length) html += `<div class="sideerr">${S.errors.map(f => `⚠ ${esc(dispWb(f.path))}<br>${esc(f.error)}`).join('<hr>')}</div>`;
   const sec = q ? bmSection() : '';
   $('#side').innerHTML = sec + (html || `<div class="hint" style="padding:12px">${q ? '검색 결과가 있는 영상이 없습니다.' : '영상이 없습니다.'}</div>`);
   $('#btnSort').textContent = S.sortDesc ? '업로드일 ↓ 최신순' : '업로드일 ↑ 오래된순';
@@ -595,7 +614,7 @@ function updateHead() {
   const v = curVideo();
   const jump = v.url ? normUrl(v.url) : '';
   $('#vinfo').innerHTML = `<div class="vtitle">${esc(v.title)}</div><div class="vmeta">
-    <span>업로드 ${esc(v.dateText || '-')}</span><span>${esc(v.wb)} › ${esc(v.sheet)}</span>
+    <span>업로드 ${esc(v.dateText || '-')}</span><span>${esc(dispWb(v.wb))} › ${esc(v.sheet)}</span>${v.ro ? '<span class="robadge" title="공유받은 폴더의 영상입니다. 원본은 수정할 수 없고, 새 타임라인은 내 기록으로 따로 저장됩니다.">🔒 공유받은 영상</span>' : ''}
     ${v.url ? `<a href="${esc(jump)}" target="_blank" rel="noopener" title="재생이 안 되는 영상(임베드 금지)은 유튜브에서 여세요">유튜브에서 열기 ↗</a>` : '<span class="warn">영상 주소(B2)가 없습니다</span>'}</div>
     <div class="ytnote">이 프로그램은 YouTube API Services(임베드 플레이어)를 사용합니다.
       <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener">YouTube 서비스 약관</a> ·
@@ -727,23 +746,23 @@ function updateDetail() {
   if (!e || e.bad) { box.innerHTML = '<div class="hint">막대를 클릭하거나 아래 목록에서 항목을 선택하면 메모가 표시됩니다.</div>'; return; }
   const link = jumpUrl(v.url, e.sec), refs = entryRefs(v, e);
   box.innerHTML = `
-    <div class="dhead"><span class="tbadge">${fmt(e.sec)}</span>${starBtn(v, e).replace('class="star', 'id="detStar" class="btn sm star')}
+    <div class="dhead"><span class="tbadge">${fmt(e.sec)}</span>${v.hasOwn && e.own ? '<span class="ownb" title="내가 따로 저장한 타임라인입니다 (내 저장 폴더의 엑셀)">내 기록</span>' : ''}${starBtn(v, e).replace('class="star', 'id="detStar" class="btn sm star')}
       <button class="btn pri" id="playhere">▶ 여기서 재생 (${fmt(e.sec)})</button>
       ${link ? `<a class="btn sm" href="${esc(link)}" target="_blank" rel="noopener" title="유튜브 사이트에서 이 시간으로 열기">유튜브에서 열기 ↗</a>` : ''}</div>
-    <div class="dkws" id="kwbox">${kwChips(v, e)}${e.keywords.length ? '' : '<span class="hint">키워드 없음</span>'}<button class="btn sm" id="kwedit" title="이 타임스탬프의 키워드를 추가·삭제합니다">＋ 키워드 편집</button></div>
+    <div class="dkws" id="kwbox">${kwChips(v, e)}${e.keywords.length ? '' : '<span class="hint">키워드 없음</span>'}${canEdit(v, e) ? '<button class="btn sm" id="kwedit" title="이 타임스탬프의 키워드를 추가·삭제합니다">＋ 키워드 편집</button>' : `<span class="rolk" title="${roNote}">🔒</span>`}</div>
     <div id="memoHost"><div class="memohead"><div class="memo">${e.text ? hl(e.text) : '<span class="hint">(메모 없음)</span>'}</div>
-      <button class="btn sm" data-edit>✎ 내용 수정</button></div></div>
+      ${canEdit(v, e) ? '<button class="btn sm" data-edit>✎ 내용 수정</button>' : `<span class="rolk" title="${roNote}">🔒</span>`}</div></div>
     <div class="rtitle">${PLACE_ICON} 참고자료</div>
     <div class="chips">
       ${refs.map((r, i) => `<span class="chip ${r.missing ? 'miss' : ''}">
         <button class="o" data-open="${i}" title="${esc(showPath(r.path))}">${PLACE_ICON}${esc(r.label)}${r.missing ? ' ⚠' : ''}</button>
-        <button class="x" data-ren="${i}" title="이름 변경">✎</button><button class="x" data-del="${i}" title="연결 해제">×</button></span>`).join('')}
+        ${r.ro ? '<span class="rolk" title="공유한 사람이 연결한 참고자료입니다 (읽기 전용)">🔒</span>' : `<button class="x" data-ren="${i}" title="이름 변경">✎</button><button class="x" data-del="${i}" title="연결 해제">×</button>`}</span>`).join('')}
       <button class="btn sm" id="addref">＋ 파일 연결</button>
     </div>`;
   $('#detStar').onclick = () => bmOpen(bmInfo(v, e));
   $('#addref').onclick = addRefs;
   $('#playhere').onclick = () => playAt(e.sec);
-  $('#kwedit').onclick = () => startKwEdit($('#kwbox'), v, e);
+  if ($('#kwedit')) $('#kwedit').onclick = () => startKwEdit($('#kwbox'), v, e);
   box.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openViewer(+b.dataset.open));
   box.querySelectorAll('[data-ren]').forEach(b => b.onclick = () => renameRef(+b.dataset.ren));
   box.querySelectorAll('[data-del]').forEach(b => b.onclick = () => delRef(+b.dataset.del));
@@ -766,10 +785,10 @@ function updateList() {
     const n = entryRefs(v, e).length, open = isOpen(v, e);
     return `<div class="row ${e.key === S.selEntry ? 'sel' : ''} ${entryHit(v, e, pq) ? 'hit' : ''} ${open ? 'open' : ''}" data-k="${esc(e.key)}">
       <div class="rowtop">${starBtn(v, e)}<button class="tg" data-tg title="내용 펼치기/접기">${open ? '▾' : '▸'}</button>
-        <span class="t">${fmt(e.sec)}</span>
+        <span class="t">${fmt(e.sec)}</span>${v.hasOwn && e.own ? '<span class="ownb" title="내가 따로 저장한 타임라인입니다 (내 저장 폴더의 엑셀)">내 기록</span>' : ''}
         <span class="kws">${e.keywords.length ? kwChips(v, e) : '<span class="nokw">키워드 없음</span>'}</span>
         ${n ? `<span class="rc">📎 ${n}</span>` : ''}</div>
-      ${open ? `<div class="rowbody"><div class="rowmemo">${e.text ? hl(e.text) : '<span class="hint">(메모 없음)</span>'}</div><button class="btn sm" data-edit>✎ 내용 수정</button></div>` : ''}</div>`;
+      ${open ? `<div class="rowbody"><div class="rowmemo">${e.text ? hl(e.text) : '<span class="hint">(메모 없음)</span>'}</div>${canEdit(v, e) ? '<button class="btn sm" data-edit>✎ 내용 수정</button>' : `<span class="rolk" title="${roNote}">🔒</span>`}</div>` : ''}</div>`;
   }).join('') || '<div class="hint">표시할 항목이 없습니다.</div>';
   lbox.classList.remove('pad'); lbox.scrollTop = keepTop;
   lbox.classList.toggle('pad', lbox.scrollHeight > lbox.clientHeight + 4);     // 넘칠 때만 끝에 여백(마지막 줄도 맨 위로 올 수 있게)
@@ -792,7 +811,7 @@ function startEdit(host, v, e) {
     if (ta.value.trim() === e.text.trim()) return end();
     save.disabled = true; msg.textContent = '저장 중…';
     try {
-      await api('/api/entry/save', { file: v.wb, sheet: v.sheet, row: e.row, text: ta.value, expected: e.text });
+      await api('/api/entry/save', { file: v.wb, sheet: v.sheet, row: e.row, text: ta.value, expected: e.text, own: !!e.own });
       S.editing = false; toast('엑셀에 저장했습니다.');
       await loadAll(true);
     } catch (err) { msg.textContent = err.message; save.disabled = false; }
@@ -848,9 +867,9 @@ function openAddEntry(v) {
       d.close();
       await loadAll(true);
       const nv = S.videos.find(x => x.key === v.key);
-      const ne = nv && nv.entries.find(x => x.row === r.row);
+      const ne = nv && nv.entries.find(x => x.row === r.row && !!x.own === !!r.own);
       if (ne) selectEntry(ne.key, true);
-      toast(r.mode === 'insert' ? `엑셀 ${r.row}행에 끼워 넣었습니다.` : `엑셀 맨 아래(${r.row}행)에 추가했습니다. (${r.reason})`, 6000);
+      toast((r.own ? '공유받은 영상이라 내 저장 폴더의 엑셀에 따로 저장했습니다. ' : '') + (r.mode === 'insert' ? `엑셀 ${r.row}행에 끼워 넣었습니다.` : `엑셀 맨 아래(${r.row}행)에 추가했습니다. (${r.reason})`), 6000);
     } catch (err) { msg.textContent = err.message; btn.disabled = false; }
   };
 }
@@ -944,7 +963,7 @@ function startKwEdit(box, v, e) {
       add();
       save.disabled = true; msg.textContent = '저장 중…';
       try {
-        await api('/api/entry/keywords', { file: v.wb, sheet: v.sheet, row: e.row, keywords: list, expected: e.keywords });
+        await api('/api/entry/keywords', { file: v.wb, sheet: v.sheet, row: e.row, keywords: list, expected: e.keywords, own: !!e.own });
         S.editing = false; toast('키워드를 엑셀에 저장했습니다.');
         await loadAll(true);
       } catch (err) { msg.textContent = err.message; save.disabled = false; }
@@ -1062,8 +1081,8 @@ function openKwPop(kw, anchor, origin) {
 
   const pick = el.querySelector('#kwPick'), hex = el.querySelector('#kwHex');
   const applyColor = c => {
-    (S.refs.keywordColors ??= {});
-    if (c) S.refs.keywordColors[nk] = c; else delete S.refs.keywordColors[nk];
+    const cx = kwCtx(), tgt = cx === 'main' ? (S.refs.keywordColors ??= {}) : ((S.refs.pcolors ??= {})[cx] ??= {});
+    if (c) tgt[nk] = c; else delete tgt[nk];
     el.querySelector('.kwhead').innerHTML = kwChip(kw, false);
     renderKwBrowse(); updateAll();
   };
@@ -1105,6 +1124,7 @@ async function addRefs() {
     } else files = r.files;
   } catch (err) { return toast(err.message); }
   if (!files.length) return;
+  files = await placeRefs(files, v); if (!files) return;
   const vr = (S.refs.videos[v.key] ??= {});
   const list = ((vr.refs ??= {})[e.key] ??= []);
   for (const f of files) {
@@ -1114,14 +1134,52 @@ async function addRefs() {
   }
   await persist(); computeHits(); renderSide(); updateAll();
 }
+/* 선택한 파일을 연결할 경로로 바꿉니다. 그 영상의 프로필 폴더 밖의 파일이면 '복사해서 보관'과 '원래 위치 링크' 중 고르게 합니다. 취소하면 null */
+async function placeRefs(files, v) {
+  const place = (f, mode) => api('/api/ref/place', { abs: f.abs || f.path, key: v.key, mode });
+  const res = [], out = [];
+  for (const f of files) {
+    const r = await place(f, '');
+    if (r.inside) res.push({ path: r.path, name: f.name }); else { res.push(null); out.push(f); }
+  }
+  let mode = '';
+  if (out.length) { mode = await askRefMode(out, v); if (!mode) return null; }
+  const done = [];
+  for (let i = 0; i < files.length; i++) {
+    if (res[i]) { done.push(res[i]); continue; }
+    const r = await place(files[i], mode);
+    done.push({ path: r.path, name: files[i].name });
+  }
+  if (mode === 'copy') toast('참고자료를 프로필 폴더의 \'참고자료\' 폴더에 복사했습니다.');
+  return done;
+}
+function askRefMode(files, v) {
+  return new Promise(res => {
+    const d = $('#refmode'), p = profById(v.pf), shared = !!p?.shared;
+    const dest = showPath(shared ? p.store : p.root) + ' / 참고자료';
+    d.innerHTML = `<form method="dialog" class="bmform"><h3>참고자료 연결 방식</h3>
+      <div class="hint">선택한 파일 ${files.length}개가 '${esc(p?.name || '')}' 프로필 폴더 밖에 있습니다. 어떻게 연결할까요?</div>
+      <label class="rmopt"><input type="radio" name="rm" value="copy" checked><span><b>사본을 프로필 폴더에 보관 (권장)</b><br>
+        <span class="hint">${esc(dest)} 에 복사하고 상대 경로로 저장합니다. 폴더를 공유해도 내 컴퓨터의 경로(사용자 이름 포함)가 노출되지 않고, 받는 사람도 열 수 있습니다. 원본이 바뀌어도 사본은 그대로이며 용량이 늘어납니다.${shared ? ' (공유받은 폴더가 아니라 내 저장 폴더에 보관됩니다)' : ''}</span></span></label>
+      <label class="rmopt"><input type="radio" name="rm" value="link"><span><b>원래 위치를 가리키는 링크만 저장</b><br>
+        <span class="hint">복사하지 않습니다. 대신 파일의 <b>절대 경로</b>(예 : C:\\Users\\이름\\…)가 timeline-refs.json에 저장됩니다. 이 폴더를 공유하면 그 경로가 함께 전달되고, 받는 사람은 파일을 열 수 없습니다.</span></span></label>
+      <div class="edbar"><span class="sp"></span><button class="btn sm" type="button" id="rmC">취소</button><button class="btn pri sm" type="button" id="rmOk">연결</button></div></form>`;
+    let done = false;
+    const fin = x => { if (done) return; done = true; if (d.open) d.close(); res(x); };
+    d.querySelector('#rmC').onclick = () => fin('');
+    d.querySelector('#rmOk').onclick = () => fin(d.querySelector('input[name=rm]:checked').value);
+    d.oncancel = ev => { ev.preventDefault(); fin(''); };
+    d.showModal();
+  });
+}
 async function renameRef(i) {
-  const v = curVideo(), e = curEntry(), r = entryRefs(v, e)[i]; if (!r) return;
+  const v = curVideo(), e = curEntry(), r = entryRefs(v, e)[i]; if (!r || r.ro) return;
   const label = await ask({ title: '참고자료 이름 변경', msg: showPath(r.path), value: r.label });
   if (label === null) return;
   r.label = label; await persist(); computeHits(); renderSide(); updateAll();
 }
 async function delRef(i) {
-  const v = curVideo(), e = curEntry(), r = entryRefs(v, e)[i]; if (!r) return;
+  const v = curVideo(), e = curEntry(), r = entryRefs(v, e)[i]; if (!r || r.ro) return;
   if (!await ask({ title: '연결 해제', msg: `"${r.label}" 연결을 해제할까요?\n(컴퓨터의 원본 파일은 삭제되지 않습니다)`, ok: '해제' })) return;
   S.refs.videos[v.key].refs[e.key].splice(i, 1);
   await persist(); computeHits(); renderSide(); updateAll();
@@ -1155,12 +1213,13 @@ async function openViewer(i) {
 function showMissing() {
   $('#vwOpen').style.display = $('#vwReveal').style.display = 'none';
   $('#vwb').innerHTML = `<p class="warn">연결된 파일을 찾을 수 없습니다. 파일이 이동·삭제되었을 수 있습니다.</p>
-    <button class="btn pri" id="relink">다른 파일로 다시 연결</button>`;
-  $('#relink').onclick = async () => {
+    ${viewerCtx?.r?.ro ? '<div class="hint">공유한 사람이 연결한 자료라 이 컴퓨터에서는 열 수 없을 수 있습니다. 공유한 사람에게 파일도 함께 공유해 달라고 요청하거나, 같은 자료를 내 영상 항목에 따로 연결해 주세요.</div>' : '<button class="btn pri" id="relink">다른 파일로 다시 연결</button>'}`;
+  if ($('#relink')) $('#relink').onclick = async () => {
     try {
       const r = await api('/api/pick-file', {});
       if (r.error || !r.files?.length) return toast(r.error ? '파일 선택창을 열 수 없습니다.' : '선택하지 않았습니다.');
-      viewerCtx.r.path = r.files[0].path;
+      const pl = await placeRefs([r.files[0]], viewerCtx.v); if (!pl) return;
+      viewerCtx.r.path = pl[0].path;
       await persist(); $('#viewer').close(); updateAll();
     } catch (err) { toast(err.message); }
   };
@@ -1176,6 +1235,14 @@ const bmNewId = p => p + Date.now().toString(36) + Math.random().toString(36).sl
 const bmFind = (vk, ek) => BM().items.find(b => b.v === vk && b.e === ek);
 const bmFolder = id => BM().folders.find(f => f.id === id);
 function bmPath(id) { const out = []; let f = bmFolder(id), n = 0; while (f && n++ < 60) { out.unshift(f.name); f = bmFolder(f.parent); } return out; }
+/* 프로필별 즐겨찾기: 프로필 이름의 맨 위 폴더(id=프로필 id)와 그 아래 폴더가 그 프로필 것입니다 */
+const bmFProf = fid => {
+  if (!fid) return 'main';
+  for (const p of S.profiles || []) if (p.id !== 'main' && (fid === p.id || fid.startsWith(p.id + '-'))) return p.id;
+  const f = bmFolder(fid); return f && f.parent ? bmFProf(f.parent) : 'main';
+};
+const bmVProf = vk => nsOf(String(vk).split('::')[0]).id;
+const bmIsRoot = id => !!id && (S.profiles || []).some(p => p.id !== 'main' && p.id === id);
 const bmPathText = id => ['즐겨찾기', ...bmPath(id)].join(' › ');
 const bmKids = parent => BM().folders.filter(f => (f.parent || '') === parent).sort((a, b) => cmp(a.name, b.name));
 function bmDesc(id, out = new Set()) { out.add(id); for (const f of bmKids(id)) bmDesc(f.id, out); return out; }
@@ -1206,19 +1273,21 @@ const bmCollapsed = new Set();
 /* 폴더 트리 (추가창·관리창·폴더 선택창에서 같이 사용) */
 function bmTree(host, o) {
   const draw = () => {
-    const ex = o.exclude, rows = [{ id: '', name: o.root || '최상위', depth: 0, kids: 0 }];
+    const ex = o.exclude, pf = o.pf && multiProf() ? o.pf : '';
+    const rows = pf && pf !== 'main' ? [{ id: pf, name: profById(pf)?.name || pf, depth: 0, kids: bmKids(pf).length }] : [{ id: '', name: o.root || '최상위', depth: 0, kids: 0 }];
     const walk = (parent, depth) => {
       for (const f of bmKids(parent)) {
         if (ex && ex.has(f.id)) continue;
+        if (pf === 'main' && bmIsRoot(f.id)) continue;          // 기본 프로필 영상의 즐겨찾기는 기본 폴더에만 둡니다
         const kids = bmKids(f.id).filter(k => !(ex && ex.has(k.id))).length;
         rows.push({ id: f.id, name: f.name, depth, kids });
         if (!bmCollapsed.has(f.id)) walk(f.id, depth + 1);
       }
     };
-    walk('', 1);
+    walk(pf && pf !== 'main' ? pf : '', 1);
     host.innerHTML = rows.map(r => `<div class="bmf${r.id === o.sel ? ' on' : ''}" data-id="${esc(r.id)}" style="padding-left:${4 + r.depth * 16}px">
       <button type="button" class="bmt" data-t="${esc(r.id)}" tabindex="-1"${r.kids ? '' : ' disabled'}>${r.kids ? (bmCollapsed.has(r.id) ? '▸' : '▾') : ''}</button>
-      <span class="bmn">${r.id ? '📁' : '⭐'} ${esc(r.name)}</span>${o.counts ? `<span class="bmc">${r.id ? bmCountIn(r.id) : BM().items.filter(b => !b.folder).length}</span>` : ''}</div>`).join('');
+      <span class="bmn">${bmIsRoot(r.id) ? (profById(r.id)?.shared ? '🔗' : '👤') : (r.id ? '📁' : '⭐')} ${esc(r.name)}</span>${o.counts ? `<span class="bmc">${r.id ? bmCountIn(r.id) : BM().items.filter(b => !b.folder).length}</span>` : ''}</div>`).join('');
   };
   host.onclick = ev => {
     const t = ev.target.closest('.bmt');
@@ -1235,13 +1304,13 @@ async function bmNewFolder(parent) {
   BM().folders.push(f); bmCollapsed.delete(parent); return f.id;
 }
 /* 폴더 고르기 창 (이동할 때) → 폴더 id('' = 최상위) 또는 null(취소) */
-function bmPickFolder({ title, exclude = null, current = '' }) {
+function bmPickFolder({ title, exclude = null, current = '', pf = '' }) {
   return new Promise(res => {
     const d = $('#bmpick');
     d.innerHTML = `<div class="bmbox"><div class="bmh1"><b>${esc(title)}</b><button class="x" data-x title="닫기">✕</button></div>
       <div class="bmtree" id="bmpTree"></div>
       <div class="bmbtns"><button class="btn sm" id="bmpNew">＋ 새 폴더</button><span class="sp"></span><button class="btn" data-x>취소</button><button class="btn pri" id="bmpOk">여기로 이동</button></div></div>`;
-    const st = { sel: current, exclude, root: '즐겨찾기 (최상위)' };
+    const st = { sel: current, exclude, pf, root: '즐겨찾기 (최상위)' };
     bmTree(d.querySelector('#bmpTree'), st);
     let done = false;
     const fin = v => { if (done) return; done = true; if (d.open) d.close(); res(v); };
@@ -1256,8 +1325,10 @@ function bmPickFolder({ title, exclude = null, current = '' }) {
 function bmOpen(info, existing) {
   const b = existing || bmFind(info.vk, info.ek);
   const d = $('#bmdlg'), defName = bmSnip(info.text, 40) || fmt(info.sec || 0);
-  const st = { sel: b ? b.folder : (S.bmLast || ''), root: '즐겨찾기 (최상위)' };
+  const pf = bmVProf(info.vk);                         // 즐겨찾기는 영상이 속한 프로필 쪽에 저장됩니다
+  const st = { sel: b ? b.folder : (S.bmLast && bmFProf(S.bmLast) === pf ? S.bmLast : ''), pf, root: '즐겨찾기 (최상위)' };
   if (st.sel && !bmFolder(st.sel)) st.sel = '';
+  if (multiProf() && pf !== 'main' && !st.sel) st.sel = pf;
   d.innerHTML = `<div class="bmbox"><div class="bmh1"><b>${b ? '★ 즐겨찾기 편집' : '☆ 즐겨찾기 추가'}</b><button class="x" data-x title="닫기 (Esc)">✕</button></div>
     <div class="bmsub">${esc(info.title || '')} · <b>${info.sec != null ? fmt(info.sec) : '?'}</b></div>
     <label class="bml">이름<input id="bmName" maxlength="200" autocomplete="off" value="${esc(b ? b.name : defName)}"></label>
@@ -1339,8 +1410,9 @@ function openBmMgr() {
     const b = ev.target.closest('[data-fa]'); if (!b || b.disabled) return;
     const a = b.dataset.fa, f = bmFolder(mg.sel);
     if (a === 'new') { const id = await bmNewFolder(mg.sel); if (id != null) { mg.sel = id; mg.q = ''; await persist(); } }
+    else if ((a === 'ren' || a === 'move' || a === 'del') && f && bmIsRoot(f.id)) toast('프로필 이름의 폴더는 이름 변경·이동·삭제할 수 없습니다. (그 안의 폴더와 즐겨찾기는 자유롭게 고칠 수 있습니다)', 5000);
     else if (a === 'ren' && f) { const n = await ask({ title: '폴더 이름 바꾸기', msg: bmPathText(f.id), value: f.name }); if (n) { f.name = String(n).trim().slice(0, 100); await persist(); } }
-    else if (a === 'move' && f) { const to = await bmPickFolder({ title: `'${f.name}' 폴더를 옮길 위치`, exclude: bmDesc(f.id), current: f.parent }); if (to != null) { f.parent = to; await persist(); } }
+    else if (a === 'move' && f) { const to = await bmPickFolder({ title: `'${f.name}' 폴더를 옮길 위치`, exclude: bmDesc(f.id), current: f.parent, pf: bmFProf(f.id) }); if (to != null) { f.parent = to; await persist(); } }
     else if (a === 'del' && f) {
       const ids = bmDesc(f.id), n = BM().items.filter(x => ids.has(x.folder)).length;
       if (!await ask({ title: '폴더 삭제', msg: `'${f.name}' 폴더와 하위 폴더 ${ids.size - 1}개, 즐겨찾기 ${n}개를 모두 삭제합니다.`, ok: '삭제' })) return;
@@ -1355,7 +1427,7 @@ function openBmMgr() {
     const a = ev.target.closest('[data-a]')?.dataset.a;
     if (!a) return bmGo(b);
     if (a === 'edit') { const t = bmTarget(b); return bmOpen({ vk: b.v, ek: b.e, sec: b.sec, title: t.v ? t.v.title : b.title, text: t.e ? t.e.text : '' }, b); }
-    if (a === 'move') { const to = await bmPickFolder({ title: `'${b.name}' 을(를) 옮길 폴더`, current: b.folder }); if (to != null) { b.folder = to; await persist(); refreshBmUi(); } return; }
+    if (a === 'move') { const to = await bmPickFolder({ title: `'${b.name}' 을(를) 옮길 폴더`, current: b.folder, pf: bmVProf(b.v) }); if (to != null) { b.folder = to; await persist(); refreshBmUi(); } return; }
     if (a === 'del') { if (!await ask({ title: '즐겨찾기 삭제', msg: `'${b.name}' 을(를) 삭제할까요?`, ok: '삭제' })) return; BM().items = BM().items.filter(x => x !== b); await persist(); refreshBmUi(); }
   };
   d.onmousedown = ev => { if (ev.target === d) d.close(); };
@@ -1388,7 +1460,7 @@ function openVMenu(btn) {
   const v = S.videos.find(x => x.key === btn.dataset.vm); if (!v) return;
   const el = document.createElement('div');
   el.className = 'vmenu'; el.dataset.k = v.key; el.setAttribute('role', 'menu');
-  el.innerHTML = `<button type="button" role="menuitem" data-a="rename">✎ 이름 변경</button><button type="button" role="menuitem" data-a="move">📂 위치 이동</button><button type="button" role="menuitem" class="danger" data-a="del">🗑 삭제</button>`;
+  el.innerHTML = `<button type="button" role="menuitem" data-a="rename">✎ 이름 변경</button>${v.sh ? '' : '<button type="button" role="menuitem" data-a="move">📂 위치 이동</button>'}<button type="button" role="menuitem" class="danger" data-a="del">🗑 삭제</button>`;
   document.body.appendChild(el);
   const r = btn.getBoundingClientRect(), w = el.offsetWidth, h = el.offsetHeight;
   el.style.left = Math.max(6, Math.min(r.right - w, innerWidth - w - 6)) + 'px';
@@ -1467,16 +1539,16 @@ function vmMove(v) {
   const d = $('#vmpick');
   const st = { sel: '', ctx: '', closed: new Set() };      // sel = 고른 엑셀 문서, ctx = 새 문서를 만들 폴더
   d.innerHTML = `<div class="bmbox"><div class="bmh1"><b>📂 '${esc(v.title)}' 을(를) 옮길 엑셀 문서</b><button class="x" data-x title="닫기">✕</button></div>
-    <div class="bmsub">지금 위치: ${esc(v.wb)}</div>
+    <div class="bmsub">지금 위치: ${esc(dispWb(v.wb))}</div>
     <div class="bmtree" id="vpTree"></div>
     <div class="hint">제목·주소·업로드일·재생 시간과 타임라인(시간·내용·키워드)이 새 시트로 옮겨지고, 연결한 참고자료·즐겨찾기·아이콘도 따라갑니다. 셀 서식과 그 밖의 칸은 옮겨지지 않습니다. 옮기기 전에 두 파일을 모두 자동 백업합니다.</div>
     <div class="bmbtns"><button class="btn sm" type="button" id="vpNew">＋ 새 엑셀 문서</button><span class="edmsg" id="vpM"></span><span class="sp"></span><button class="btn" type="button" data-x>취소</button><button class="btn pri" type="button" id="vpOk" disabled>여기로 이동</button></div></div>`;
-  const tree = d.querySelector('#vpTree'), msg = d.querySelector('#vpM'), ok = d.querySelector('#vpOk');
+  const tree = d.querySelector('#vpTree'), msg = d.querySelector('#vpM'), ok = d.querySelector('#vpOk'), vpre = nsPre(v.pf);
   const draw = () => {
     const root = { f: {}, w: [] };
     for (const f of S.lib.files) {
-      if (f.error) continue;
-      const parts = f.path.split('/'); let n = root;
+      if (f.error || (f.profile || 'main') !== v.pf || f.shared) continue;      // 같은 프로필 안에서만 옮깁니다
+      const parts = f.path.slice(vpre.length).split('/'); let n = root;
       for (const p of parts.slice(0, -1)) n = (n.f[p] ??= { f: {}, w: [] });
       n.w.push({ name: parts.at(-1), path: f.path, cnt: f.videos.length });
     }
@@ -1500,7 +1572,7 @@ function vmMove(v) {
     const t = ev.target.closest('.bmt');
     if (t) { st.closed.has(t.dataset.t) ? st.closed.delete(t.dataset.t) : st.closed.add(t.dataset.t); draw(); return; }
     const f = ev.target.closest('[data-file]');
-    if (f) { if (f.classList.contains('dis')) return; st.sel = f.dataset.file; st.ctx = st.sel.includes('/') ? st.sel.slice(0, st.sel.lastIndexOf('/')) : ''; msg.textContent = ''; draw(); return; }
+    if (f) { if (f.classList.contains('dis')) return; st.sel = f.dataset.file; const rl = st.sel.slice(vpre.length); st.ctx = rl.includes('/') ? rl.slice(0, rl.lastIndexOf('/')) : ''; msg.textContent = ''; draw(); return; }
     const dr = ev.target.closest('[data-dir]');
     if (dr) { st.ctx = dr.dataset.dir; st.sel = ''; draw(); }
   };
@@ -1512,7 +1584,7 @@ function vmMove(v) {
     const name = await ask({ title: '새 엑셀 문서', msg: '만들 위치: ' + (st.ctx || '라이브러리 (최상위)'), value: '새 문서', ok: '만들기' });
     if (!name) return;
     try {
-      const r = await api('/api/doc/create', { folder: st.ctx, name });
+      const r = await api('/api/doc/create', { folder: vpre ? '@' + v.pf + (st.ctx ? '/' + st.ctx : '') : st.ctx, name });
       await loadAll(true); st.sel = r.path; msg.textContent = ''; draw();
     } catch (err) { msg.textContent = err.message; }
   };
@@ -1574,18 +1646,146 @@ $('#main').addEventListener('click', ev => {
 $('#btnSort').onclick = () => { S.sortDesc = !S.sortDesc; renderSide(); };
 $('#btnMode').onclick = () => { S.mode = S.mode === 'tree' ? 'flat' : 'tree'; renderSide(); };
 $('#btnRefresh').onclick = () => loadAll(true).then(() => toast('다시 읽었습니다.')).catch(err => toast(err.message));
-$('#btnLib').onclick = async () => {
-  try {
-    const r = await api('/api/library/pick', {});
-    let p;
-    if (r.error) p = await ask({ title: '라이브러리 폴더 경로', msg: '엑셀 파일들이 들어 있는 폴더 경로를 입력해 주세요.', value: hidePaths() ? '' : (S.lib?.root || '') });
-    else p = r.paths?.[0];
-    if (!p) return;
-    await api('/api/library/set', { path: p });
-    S.selKey = null; S.selEntry = null;
-    await loadAll(); toast('폴더를 변경했습니다.');
-  } catch (err) { toast(err.message); }
-};
+/* ---------- 프로필(연결한 폴더) 관리 ---------- */
+const sharedNoteHtml = (inputId, val, browseId) => `<div class="pnote"><b>다음 기능이 제한됩니다</b>
+        <ul><li>새로운 영상과 폴더 추가</li><li>공유받은 엑셀 시트의 타임라인 수정·제거 (영상 이름 변경·위치 이동·삭제 포함)</li></ul>
+        <div>공유받은 폴더의 파일은 <b>절대 수정하지 않습니다.</b> 그 영상에 새로 추가하는 타임라인은 아래 '내 기록 저장 폴더'의 별도 엑셀(같은 경로, 같은 시트 이름)에 저장되고, 화면에서는 원본과 함께 한 영상으로 보입니다.<br>공유한 사람의 <code>timeline-refs.json</code>이 있으면 그 참고자료·아이콘·키워드 색이 읽기 전용으로 함께 보입니다. 내가 추가하는 참고자료·즐겨찾기·키워드 색은 내 저장 폴더에 따로 저장되며, 파일을 복사해 연결하면 내 저장 폴더의 '참고자료' 폴더에 보관됩니다. 수정하기 전 사본은 백업 폴더에 보관됩니다.</div>
+        <label>내 기록 저장 폴더 (비우면 자동 생성) <span class="pinl"><input id="${inputId}" value="${esc(val)}" autocomplete="off" placeholder="비우면 앱 폴더의 data/shared 안에 자동 생성"><button class="btn sm" type="button" id="${browseId}">찾아보기</button></span></label>
+        <div class="hint">저장 폴더는 공유받은 폴더 밖, 쓰기 가능한 내 컴퓨터 폴더여야 하며 백업 폴더와 겹치면 안 됩니다.</div></div>`;
+async function pickFolder(cur, title) {
+  let r; try { r = await api('/api/library/pick', { init: cur || '', title }); } catch { r = { error: 1 }; }
+  if (r.error) return await ask({ title, msg: '폴더 경로를 입력해 주세요.', value: hidePaths() ? '' : (cur || '') });
+  return r.paths?.[0] || '';
+}
+function openProfiles() {
+  const d = $('#profdlg');
+  const st = { adding: false, shared: false, busy: false, msg: '', path: '', name: '', store: '' };
+  const render = () => {
+    const rows = (S.profiles || []).map(p => `<div class="prow" data-id="${esc(p.id)}">
+      <div class="phead"><b>${p.shared ? '🔗' : '👤'} ${esc(p.name)}</b>${p.shared ? '<span class="robadge">공유받은 폴더 · 읽기 전용</span>' : (p.id === 'main' ? '<span class="robadge main">기본</span>' : '')}${p.missing ? '<span class="robadge warn">연결 안 됨</span>' : ''}
+        <span class="sp"></span><span class="hint">엑셀 ${p.files}개 · 영상 ${p.videos}개</span></div>
+      <div class="ppath" title="${esc(hidePaths() ? '' : p.root)}">📂 ${esc(showPath(p.root))}</div>
+      ${p.shared ? `<div class="ppath sub" title="${esc(hidePaths() ? '' : p.store)}">✍ 내 기록 저장 폴더: ${esc(showPath(p.store))}</div>` : ''}
+      <div class="pbtns"><button class="btn sm" type="button" data-a="rn">이름 변경</button><button class="btn sm" type="button" data-a="pth">폴더 경로 변경</button>${p.id === 'main' ? '' : '<button class="btn sm danger" type="button" data-a="rm">연결 해제</button>'}</div></div>`).join('');
+    const form = st.adding ? `<div class="padd">
+      <h4>새 프로필 추가</h4>
+      <label>폴더 <span class="pinl"><input id="pfP" value="${esc(st.path)}" autocomplete="off" placeholder="엑셀 파일·폴더·timeline-refs.json 이 있는 폴더"><button class="btn sm" type="button" id="pfBrowse">찾아보기</button></span></label>
+      <label>프로필 이름 <input id="pfN" value="${esc(st.name)}" autocomplete="off" maxlength="30" placeholder="예 : 영상 아카이브"></label>
+      <label class="chk"><input type="checkbox" id="pfS"${st.shared ? ' checked' : ''}> 이 폴더는 드라이브를 통해 공유받은 파일입니다</label>
+      ${st.shared ? sharedNoteHtml('pfSt', st.store, 'pfBrowse2') : ''}
+      <div class="edbar"><span class="edmsg" id="pfM">${esc(st.msg)}</span><button class="btn sm" type="button" id="pfCancel">취소</button><button class="btn pri sm" type="button" id="pfOk"${st.busy ? ' disabled' : ''}>프로필 추가</button></div></div>` : '';
+    d.innerHTML = `<form method="dialog" class="bmform"><h3>프로필 (연결한 폴더)</h3>
+      <div class="hint">프로필 하나 = 엑셀 파일·하위 폴더·timeline-refs.json 이 들어 있는 폴더 하나입니다. 여러 개를 연결하면 화면에서는 한 목록에 함께 보입니다.</div>
+      <div class="plist">${rows}<div class="prow"><div class="phead"><b>🗄 백업 폴더</b><span class="sp"></span><span class="hint">수정 전 사본 · 연결 정보 백업 · 정리 기록</span></div>
+        <div class="ppath" title="${esc(hidePaths() ? '' : (S.lib.backup?.root || ''))}">📂 ${esc(showPath(S.lib.backup?.root) || '(정하지 않음 — 각 폴더 안의 .backup 사용)')}</div>
+        <div class="pbtns"><button class="btn sm" type="button" id="pfBk">백업 폴더 변경</button></div></div></div>${form}
+      <div class="edbar">${st.adding ? '' : '<button class="btn sm" type="button" id="pfAdd">＋ 프로필 추가</button>'}<span class="sp"></span><button class="btn" type="button" id="pfClose">닫기</button></div></form>`;
+  };
+  const refresh = async () => { S.selKey = null; S.selEntry = null; await loadAll(); render(); };
+  d.onclick = async ev => {
+    const t = ev.target;
+    if (t.closest('#pfClose')) return d.close();
+    if (t.closest('#pfBk')) {
+      try {
+        const np = await pickFolder(S.lib.backup?.root, '백업 폴더 경로'); if (!np) return;
+        const r = await api('/api/backup/set', { path: np, moveOld: true });
+        await refresh(); toast('백업 폴더를 바꿨습니다.' + (r.moved ? ` 기존 백업 ${r.moved}개를 옮겼습니다.` : ''));
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    if (t.closest('#pfAdd')) { st.adding = true; st.msg = ''; return render(); }
+    if (t.closest('#pfCancel')) { Object.assign(st, { adding: false, shared: false, path: '', name: '', store: '', msg: '' }); return render(); }
+    const keep = () => { st.path = $('#pfP')?.value || ''; st.name = $('#pfN')?.value || ''; st.store = $('#pfSt')?.value || ''; };
+    if (t.closest('#pfBrowse')) { keep(); const p = await pickFolder(st.path, '프로필 폴더 경로'); if (p) st.path = p; return render(); }
+    if (t.closest('#pfBrowse2')) { keep(); const p = await pickFolder(st.store, '내 기록 저장 폴더 경로'); if (p) st.store = p; return render(); }
+    if (t.closest('#pfS')) { keep(); st.shared = $('#pfS').checked; return render(); }
+    if (t.closest('#pfOk')) {
+      keep(); st.busy = true; st.msg = '확인하는 중…'; render();
+      try {
+        await api('/api/profile/add', { name: st.name.trim(), path: st.path.trim(), shared: st.shared, store: st.shared ? st.store.trim() : '' });
+        Object.assign(st, { adding: false, shared: false, path: '', name: '', store: '', msg: '', busy: false });
+        await refresh(); toast('프로필을 추가했습니다.');
+      } catch (err) { st.busy = false; st.msg = err.message; render(); }
+      return;
+    }
+    const row = t.closest('.prow'), b = t.closest('[data-a]');
+    if (!row || !b) return;
+    const p = profById(row.dataset.id); if (!p) return;
+    try {
+      if (b.dataset.a === 'rn') {
+        const n = await ask({ title: '프로필 이름 변경', value: p.name, ok: '변경' });
+        if (n && n.trim()) { await api('/api/profile/update', { id: p.id, name: n.trim() }); await refresh(); }
+      } else if (b.dataset.a === 'pth') {
+        const np = await pickFolder(p.root, '프로필 폴더 경로'); if (!np) return;
+        await api('/api/profile/update', { id: p.id, path: np }); await refresh(); toast('폴더 경로를 변경했습니다.');
+      } else if (b.dataset.a === 'rm') {
+        if (!await ask({ title: '연결 해제', msg: `'${p.name}' 프로필의 연결을 해제할까요?\n폴더와 파일은 지워지지 않습니다.` + (p.shared ? '\n내 기록 저장 폴더도 그대로 남으며, 같은 저장 폴더로 다시 연결하면 내 기록이 돌아옵니다.' : ''), ok: '연결 해제', danger: true })) return;
+        await api('/api/profile/remove', { id: p.id }); await refresh(); toast('연결을 해제했습니다.');
+      }
+    } catch (err) { toast(err.message); }
+  };
+  d.oninput = ev => { if (ev.target.id === 'pfP') st.path = ev.target.value; if (ev.target.id === 'pfN') st.name = ev.target.value; if (ev.target.id === 'pfSt') st.store = ev.target.value; };
+  render(); d.showModal();
+}
+$('#btnLib').onclick = openProfiles;
+
+/* ---------- 첫 실행 안내: 엑셀·파일 폴더 / 백업 폴더 정하기, (선택) 공유받은 폴더 연결 ---------- */
+function openSetup() {
+  if (S.setupOpen) return; S.setupOpen = true;
+  const d = $('#setupdlg'), lib = S.lib, mainName = (S.profiles || []).find(p => p.id === 'main')?.name || '내 기록';
+  const st = { mode: 'own', path: { own: lib.root, shared: '' }, name: { own: mainName, shared: '' }, store: '', bk: lib.backup?.root || lib.backup?.suggest || '', moveOld: true, msg: '', busy: false };
+  const keep = () => {
+    const v = id => $('#' + id)?.value;
+    if (v('suP') != null) st.path[st.mode] = v('suP'); if (v('suN') != null) st.name[st.mode] = v('suN');
+    if (v('suSS') != null) st.store = v('suSS'); if (v('suB') != null) st.bk = v('suB');
+    const m = $('#suMove'); if (m) st.moveOld = m.checked;
+  };
+  const render = () => {
+    const sh = st.mode === 'shared';
+    d.innerHTML = `<form method="dialog" class="bmform"><h3>처음 설정</h3>
+      <div class="hint">영상 기록을 불러올 폴더를 연결하고, 백업 폴더를 정해 주세요. 나중에 위쪽 '📂 프로필·폴더'에서 바꾸거나 더 연결할 수 있습니다.</div>
+      <div class="suseg" role="tablist"><button type="button" role="tab" class="${sh ? '' : 'on'}" data-m="own">📁 폴더 연결</button><button type="button" role="tab" class="${sh ? 'on' : ''}" data-m="shared">🔗 공유받은 폴더 연결</button></div>
+      <div class="hint">${sh ? '다른 사람이 드라이브로 공유해 준(동기화된) 폴더를 <b>읽기 전용</b>으로 연결합니다. 내 기본 폴더는 지금 설정 그대로(' + esc(showPath(lib.root)) + ') 쓰고, 나중에 바꿀 수 있습니다.' : '엑셀 문서(영상 기록), 연결 정보(timeline-refs.json), 복사해 둔 참고자료를 저장할 내 폴더입니다. 이 폴더를 공유하면 받은 사람이 볼 수 있습니다.'}</div>
+      <label>${sh ? '공유받은 폴더' : '엑셀시트와 파일을 저장할 폴더'} <span class="pinl"><input id="suP" value="${esc(st.path[st.mode])}" autocomplete="off" placeholder="${sh ? '공유받은(동기화된) 폴더 경로' : '폴더 경로'}"><button class="btn sm" type="button" data-b="suP">찾아보기</button></span></label>
+      <label>프로필 이름 <input id="suN" value="${esc(st.name[st.mode])}" autocomplete="off" maxlength="30" placeholder="예 : 영상 아카이브"></label>
+      ${sh ? sharedNoteHtml('suSS', st.store, 'suSSb').replace('id="suSSb"', 'data-b="suSS"') : ''}
+      <div class="susep"></div>
+      <label>백업 폴더 <span class="pinl"><input id="suB" value="${esc(st.bk)}" autocomplete="off"><button class="btn sm" type="button" data-b="suB">찾아보기</button></span></label>
+      <div class="hint">엑셀을 고치기 전 사본, 연결 정보 백업, 정리 기록이 저장됩니다. <b>공유할 폴더 밖의 다른 폴더</b>를 고르세요. 안에 두면 지운 내용의 옛 사본까지 함께 공유될 수 있습니다. 공유받은 폴더를 연결해도 백업 폴더는 필요합니다.</div>
+      ${lib.backup?.legacy ? `<label class="chk"><input type="checkbox" id="suMove"${st.moveOld ? ' checked' : ''}> 이미 폴더 안에 있는 기존 백업(.backup 등)을 새 백업 폴더로 옮기기</label>` : ''}
+      <div class="edbar"><span class="edmsg" id="suM">${esc(st.msg)}</span><button class="btn pri" type="button" id="suGo"${st.busy ? ' disabled' : ''}>${sh ? '공유받은 폴더 연결하고 시작하기' : '시작하기'}</button></div></form>`;
+  };
+  d.onclick = async ev => {
+    const m = ev.target.closest('[data-m]');
+    if (m) { keep(); st.mode = m.dataset.m; st.msg = ''; return render(); }
+    const b = ev.target.closest('[data-b]');
+    if (b) {
+      keep();
+      const id = b.dataset.b, cur = id === 'suP' ? st.path[st.mode] : id === 'suB' ? st.bk : st.store;
+      const p = await pickFolder(cur, id === 'suP' ? (st.mode === 'shared' ? '공유받은 폴더 선택' : '엑셀시트와 파일을 저장할 폴더 선택') : id === 'suB' ? '백업 폴더 선택' : '내 기록 저장 폴더 선택');
+      if (p) { if (id === 'suP') st.path[st.mode] = p; else if (id === 'suB') st.bk = p; else st.store = p; st.msg = ''; }
+      return render();
+    }
+    if (!ev.target.closest('#suGo')) return;
+    keep(); st.busy = true; st.msg = '설정하는 중…'; render();
+    try {
+      const sh = st.mode === 'shared', pth = st.path[st.mode].trim(), nm = st.name[st.mode].trim();
+      if (!st.bk.trim()) throw new Error('백업 폴더를 정해 주세요');
+      if (sh && !pth) throw new Error('공유받은 폴더를 정해 주세요');
+      if (!sh) {
+        if (pth && pth !== lib.root) await api('/api/library/set', { path: pth });
+        if (nm && nm !== mainName) await api('/api/profile/update', { id: 'main', name: nm });
+      }
+      await api('/api/backup/set', { path: st.bk.trim(), moveOld: !!st.moveOld || !lib.backup?.legacy });
+      if (sh) await api('/api/profile/add', { name: nm, path: pth, shared: true, store: st.store.trim() });
+      await api('/api/setup/done', {});
+      S.setupOpen = false; d.close(); S.selKey = null; S.selEntry = null; await loadAll();
+      toast(sh ? '설정을 마치고 공유받은 폴더를 연결했습니다.' : '설정을 마쳤습니다.');
+    } catch (err) { st.busy = false; st.msg = err.message; render(); }
+  };
+  d.oncancel = ev => ev.preventDefault();                 // 설정을 마치기 전에는 닫지 못합니다
+  render(); d.showModal();
+}
 $('#btnQuit').onclick = async () => {
   const nOrph = (S.orphans || []).length;
   if (!await ask({ title: '종료', msg: '서버를 종료할까요? 다시 쓰려면 run.bat 을 실행하세요.\n종료할 때 엑셀에 없는 항목의 흔적(끊어진 연결·없는 키워드 색 등)을 timeline-refs.json에서 정리하고, 걷어낸 내용은 timeline-refs.removed.json에 보관합니다.' + (nOrph ? `\n\n⚠ 아직 이어 붙이지 않은 끊어진 연결이 ${nOrph}곳 있습니다. 진단 › 연결 복구에서 이어 붙이지 않으면 이것도 보관 파일로 옮겨집니다.` : ''), ok: '종료' })) return;
@@ -1648,7 +1848,7 @@ async function openImport() {
   const sh = () => imp.scan.sheets[imp.si];
   const matches = () => { const s = sh(); return s && s.vid ? S.videos.filter(v => ytId(v.url) === s.vid) : []; };
   const tv = () => imp.target && imp.target !== '__new' ? S.videos.find(v => v.key === imp.target) : null;
-  const names = () => S.lib.files.filter(f => !f.error).map(f => f.path);
+  const names = () => S.lib.files.filter(f => !f.error && !f.shared).map(f => f.path);
   const pickSheet = i => {                              // 시트를 바꾸면 대상·체크 상태를 다시 정함
     imp.si = i; const s = sh(); if (!s) return;
     const m = matches();
@@ -1669,7 +1869,7 @@ async function openImport() {
       return;
     }
     const sheetSel = imp.scan.sheets.length > 1 ? `<label class="impf">시트 <select id="impSheet">${imp.scan.sheets.map((x, i) => `<option value="${i}"${i === imp.si ? ' selected' : ''}>${esc(x.sheet)} — ${esc(x.title)} (${x.entries.length}개)</option>`).join('')}</select></label>` : `<div class="impf"><b>${esc(s.title)}</b> <span class="hint">· 타임라인 ${s.entries.length}개${s.bad ? ` · 시간 형식 오류 ${s.bad}개는 제외` : ''}</span></div>`;
-    const tgt = `<label class="impf">넣을 곳 <select id="impTgt">${m.map(v => `<option value="${esc(v.key)}"${imp.target === v.key ? ' selected' : ''}>같은 영상: ${esc(v.wb.replace(/\.xlsx$/i, ''))} › ${esc(v.sheet)} (${v.entries.length}개)</option>`).join('')}<option value="__new"${imp.target === '__new' ? ' selected' : ''}>＋ 새 시트로 추가…</option></select></label>
+    const tgt = `<label class="impf">넣을 곳 <select id="impTgt">${m.map(v => `<option value="${esc(v.key)}"${imp.target === v.key ? ' selected' : ''}>같은 영상: ${esc(dispWb(v.wb).replace(/\.xlsx$/i, ''))} › ${esc(v.sheet)}${v.ro ? ' (공유받은 영상 → 내 기록으로 저장)' : ''} (${v.entries.length}개)</option>`).join('')}<option value="__new"${imp.target === '__new' ? ' selected' : ''}>＋ 새 시트로 추가…</option></select></label>
       ${imp.target === '__new' ? `<div class="impf impnew"><label>문서 <select id="impWb">${names().map(n => `<option value="${esc(n)}"${n === imp.newWb ? ' selected' : ''}>${esc(n.replace(/\.xlsx$/i, ''))}</option>`).join('')}</select></label>
         <label>시트 이름 <input id="impNm" value="${esc(imp.newName)}" maxlength="31" autocomplete="off"></label></div>` : ''}
       ${m.length ? '' : `<div class="hint">${s.vid ? '내 라이브러리에는 이 영상과 같은 시트가 없습니다.' : '이 시트의 영상 주소를 유튜브 영상으로 인식하지 못했습니다.'} 새 시트로 만들거나, 위에서 다른 시트를 고르세요.</div>`}`;
@@ -1680,7 +1880,7 @@ async function openImport() {
         <span class="impk">${imp.noKw ? '' : e.keywords.map(k => `<span class="kw">${esc(k)}</span>`).join('')}</span><span class="imps">${IMP_LB[st]}</span></label>`;
     }).join('');
     const n = imp.checked.size;
-    const dest = imp.target === '__new' ? `새 시트 '${esc(imp.newName || '?')}' (${esc(imp.newWb.replace(/\.xlsx$/i, ''))})` : (t ? `${esc(t.wb.replace(/\.xlsx$/i, ''))} › ${esc(t.sheet)}` : '');
+    const dest = imp.target === '__new' ? `새 시트 '${esc(imp.newName || '?')}' (${esc(dispWb(imp.newWb).replace(/\.xlsx$/i, ''))})` : (t ? `${esc(dispWb(t.wb).replace(/\.xlsx$/i, ''))} › ${esc(t.sheet)}` : '');
     d.innerHTML = `<div class="bmmbox">${head}<div class="impbody">${sheetSel}${tgt}
       <div class="imptool"><button class="btn sm" id="impAll" type="button">전체 선택</button><button class="btn sm" id="impNone" type="button">전체 해제</button><button class="btn sm" id="impNew" type="button">새 항목만</button>
         <label class="chk"><input type="checkbox" id="impNoKw"${imp.noKw ? ' checked' : ''}> 키워드는 가져오지 않기</label><span class="sp"></span><span class="hint">${n} / ${s.entries.length}개 선택</span></div>
@@ -1747,9 +1947,12 @@ function sheetNameProblem(name, taken) {
 
 function openNewDoc(folder) {
   const d = $('#newdoc');
-  const tpl = S.lib.template;
+  const tpl = S.lib.template, ns0 = nsOf(folder);
+  const own = (S.profiles || []).filter(p => !p.shared);
+  const pf0 = own.some(p => p.id === ns0.id) ? ns0.id : 'main';
   d.innerHTML = `<form method="dialog" class="bmform"><h3>새 엑셀 문서 만들기</h3>
-    <label>폴더 <input id="ndF" value="${esc(folder || '')}" autocomplete="off" placeholder="예 : 일상/여행 (비우면 최상위)"></label>
+    ${own.length > 1 ? `<label>프로필 <select id="ndP">${own.map(p => `<option value="${esc(p.id)}"${p.id === pf0 ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}
+    <label>폴더 <input id="ndF" value="${esc(pf0 === ns0.id ? ns0.rel : '')}" autocomplete="off" placeholder="예 : 일상/여행 (비우면 최상위)"></label>
     <label>파일 이름 <input id="ndN" autocomplete="off" placeholder="예 : 국내여행 (.xlsx는 자동으로 붙습니다)"></label>
     <div class="hint">없는 폴더는 새로 만듭니다. ${tpl ? `'${esc(tpl)}'을 복사해서 만듭니다.` : '내장 기본 양식으로 만듭니다. (라이브러리 맨 위 폴더에 <b>Template.xlsx</b>를 두면 그 파일을 복사해서 만듭니다.)'}</div>
     <div class="edbar"><span class="edmsg" id="ndM"></span><button class="btn sm" type="button" id="ndC">취소</button><button class="btn pri sm" type="button" id="ndS">만들고 영상 추가</button></div></form>`;
@@ -1760,9 +1963,10 @@ function openNewDoc(folder) {
     if (!$('#ndN').value.trim()) { msg.textContent = '파일 이름을 입력해 주세요'; return; }
     btn.disabled = true; msg.textContent = '만드는 중…';
     try {
-      const r = await api('/api/doc/create', { folder: $('#ndF').value.trim(), name: $('#ndN').value.trim() });
+      const pid = $('#ndP') ? $('#ndP').value : pf0, fr = $('#ndF').value.trim();
+      const r = await api('/api/doc/create', { folder: pid === 'main' ? fr : '@' + pid + (fr ? '/' + fr : ''), name: $('#ndN').value.trim() });
       d.close(); await loadAll(true);
-      toast(`새 문서를 만들었습니다: ${r.path} (${r.template === 'user' ? '내 템플릿 파일 복사' : '내장 양식'})`, 5000);
+      toast(`새 문서를 만들었습니다: ${dispWb(r.path)} (${r.template === 'user' ? '내 템플릿 파일 복사' : '내장 양식'})`, 5000);
       openAddVideo(r.path);
     } catch (err) { msg.textContent = err.message; btn.disabled = false; }
   };
@@ -1773,8 +1977,9 @@ function openNewDoc(folder) {
 function openAddVideo(file) {
   const d = $('#addvid'), f = S.lib.files.find(x => x.path === file);
   if (!f) return toast('문서를 찾지 못했습니다. 새로고침 후 다시 시도해 주세요.');
+  if (f.shared) return toast('공유받은 폴더에는 새 영상을 추가할 수 없습니다. 내 폴더(프로필)의 문서를 골라 주세요.');
   const taken = (f.sheets || []).map(x => x.name);
-  d.innerHTML = `<form method="dialog" class="bmform"><h3>영상 추가 <span class="hint">— ${esc(file.replace(/\.xlsx$/i, ''))}</span></h3>
+  d.innerHTML = `<form method="dialog" class="bmform"><h3>영상 추가 <span class="hint">— ${esc(dispWb(file).replace(/\.xlsx$/i, ''))}</span></h3>
     <label>영상 주소 <input id="avU" autocomplete="off" placeholder="유튜브 링크를 붙여넣으세요"></label>
     <div class="avprev"><div id="avP"></div><div class="hint" id="avS">주소를 붙여넣으면 제목과 재생 시간을 자동으로 불러옵니다.</div></div>
     <label>제목 <input id="avT" autocomplete="off"></label>
@@ -2053,7 +2258,7 @@ function diagRelink() {
     <div class="rlall"><button class="btn sm pri" data-a="all"${nSug ? '' : ' disabled'}>추천대로 모두 연결 (${nSug})</button></div>${rows}`;
 }
 function diagSheets() {
-  return `<div class="hint">라이브러리 폴더: ${esc(showPath(S.lib.root))}</div>` + (S.lib.files.map(f => `<div class="df">📒 ${esc(f.path)}</div>` +
+  return (S.profiles || []).map(p => `<div class="hint">${p.shared ? '🔗 공유받은 폴더' : '👤'} ${esc(p.name)}: ${esc(showPath(p.root))}${p.shared ? ` · 내 저장 폴더: ${esc(showPath(p.store))}` : ''}${p.missing ? ' ⚠ 폴더를 찾을 수 없습니다' : ''}</div>`).join('') + (S.lib.files.map(f => `<div class="df">📒 ${esc(dispWb(f.path))}${f.shared ? ' <span class="robadge">공유받은 폴더</span>' : ''}</div>` + (f.warn ? `<div class="ds err"><span class="st">⚠</span><span class="nt">${esc(f.warn)}</span></div>` : '') +
     (f.error ? `<div class="ds err"><span class="st">⚠</span><span class="nt">${esc(f.error)}</span></div>` : '') +
     (f.sheets || []).map(sh => `<div class="ds ${sh.status}"><span class="st">${sh.status === 'ok' ? '✅' : '➖'}</span><span class="nm">${esc(sh.name)}</span><span class="nt">${esc(sh.note)}</span></div>`).join('')).join('')
     || '<div class="hint">읽은 엑셀 파일이 없습니다. 라이브러리 폴더에 .xlsx 파일이 있는지 확인해 주세요.</div>');
@@ -2067,8 +2272,8 @@ function diagCheck() {
   const item = (ic, a, b, cls = '') => `<div class="ds ${cls}"><span class="st">${ic}</span><span class="nm">${esc(a)}</span><span class="nt">${esc(b)}</span></div>`;
   const I = diagIssues();
   let h = (I.read + I.miss + I.bad ? `<div class="diagsum err">⚠ 확인이 필요한 오류가 ${I.read + I.miss + I.bad}건 있습니다. 아래 빨간 표시 항목을 확인해 주세요.</div>` : `<div class="diagsum ok">✅ 읽기 오류·참고자료 누락·시간 형식 오류가 없습니다.</div>`) + `<div class="hint">읽은 엑셀 ${L.files.filter(f => !f.error).length}개 · 영상 ${S.videos.length}개 · 새 문서 기본 양식: ${L.template ? `내 템플릿 파일 (${esc(L.template)}, 목록에서는 제외)` : '내장 양식 (라이브러리 맨 위 폴더에 Template.xlsx를 두면 새 문서를 그것으로 만듭니다)'}</div>`;
-  h += sec('읽지 못한 엑셀 파일', S.errors.length ? S.errors.map(f => item('⚠', f.path, f.error, 'err')).join('') : '<div class="hint">없음</div>');
-  h += sec('읽지 않는 파일 (이름·형식 때문에 목록에 안 나오는 경우)', ign.length ? ign.map(x => item('➖', x.path, x.reason)).join('') : '<div class="hint">없음</div>');
+  h += sec('읽지 못한 엑셀 파일', S.errors.length ? S.errors.map(f => item('⚠', dispWb(f.path), f.error, 'err')).join('') : '<div class="hint">없음</div>');
+  h += sec('읽지 않는 파일 (이름·형식 때문에 목록에 안 나오는 경우)', ign.length ? ign.map(x => item('➖', dispWb(x.path), x.reason)).join('') : '<div class="hint">없음</div>');
   if (tmp.length) h += `<div class="hint">엑셀 임시 파일 ${tmp.length}개(~$…)는 엑셀이 열려 있을 때 생기며 무시해도 됩니다.</div>`;
   h += sec('영상은 보이지만 일부 기능이 제한되는 경우',
     [noUrl.length ? item('🔗', `주소(B2) 없음 ${noUrl.length}개`, '플레이어를 표시할 수 없습니다: ' + noUrl.slice(0, 5).map(v => v.title).join(', ') + (noUrl.length > 5 ? ' 외' : '')) : '',

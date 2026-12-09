@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import mimetypes
+import copy
 import os
 import posixpath
 import re
@@ -31,12 +32,14 @@ from urllib.parse import urlparse, parse_qs, quote
 from urllib.request import Request, urlopen
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(APP_DIR, "data")           # 공유받은 폴더용 '내 저장 폴더' 기본 위치(공유할 폴더 밖)
 WEB_DIR = os.path.join(APP_DIR, "web")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 REFS_NAME = "timeline-refs.json"
+REF_DIR = "참고자료"                            # 참고자료를 복사해 보관하는 폴더(프로필 폴더 맨 위). 엑셀 문서 검색에서는 제외
 REMOVED_NAME = "timeline-refs.removed.json"   # 종료 때 정리된 항목의 보관 파일(복구용)
 FIRST_PORT = 8765
-APP_VERSION = "1.2.0 (2026-11-20)"
+APP_VERSION = "1.3.0 (2026-12-09)"
 
 # 새 버전 알림용 GitHub 저장소 ("소유자/저장소"). 배포하는 사람이 여기에 적습니다. 비워 두면 알림 기능이 꺼집니다.
 # config.json의 "update_repo"로도 지정할 수 있습니다(그쪽이 우선).
@@ -45,6 +48,8 @@ UPDATE_REPO = "ERIM-Hyun/Video-Timeline-Manager"
 DEFAULT_CONFIG = {
     "library": os.path.join(APP_DIR, "library"),
     "update_check": False,   # 새 버전 알림 확인. 기본은 꺼짐(설정에서 켜면 하루 한 번 GitHub에 접속). UPDATE_REPO가 비어 있으면 동작하지 않음
+    "backup": "",            # 백업·정리 기록을 보관할 폴더. 비어 있으면 예전처럼 각 폴더 안의 .backup 을 씁니다(첫 실행 안내 창에서 정함)
+    "setup_done": False,     # 첫 실행 안내(폴더·백업 폴더 정하기)를 마쳤는지
     "auto_exit_minutes": 3,  # 브라우저가 닫힌 뒤 서버를 자동 종료할 때까지의 시간(분). 0이면 자동 종료 안 함
 }
 
@@ -81,6 +86,209 @@ def library_root():
     root = os.path.abspath(load_config()["library"])
     os.makedirs(root, exist_ok=True)
     return root
+
+
+# ------------------------------------------------------------------ 프로필 (여러 폴더 연결)
+# 프로필 = 엑셀·폴더가 있는 상위 폴더(root) 하나. 첫 번째 프로필('main')이 내 기본 프로필이며 즐겨찾기·키워드 색상이 저장됩니다.
+# 공유받은 프로필(shared)은 읽기 전용으로만 읽고, 참고자료 연결(timeline-refs.json)과 내가 새로 쓴 타임라인은
+# 내가 정한 저장 폴더(store)에 따로 저장합니다. 두 곳의 내용은 화면에서 한 영상으로 합쳐 보입니다.
+MAIN_ID = "main"
+MSG_RO_ENTRY = "공유받은 타임라인은 수정할 수 없습니다. 새 타임라인을 추가하면 내 기록으로 따로 저장됩니다."
+MSG_RO_ADD = "공유받은 폴더에는 새 영상이나 문서를 추가할 수 없습니다. 내 폴더(프로필)에서 추가해 주세요."
+MSG_RO_VIDEO = "공유받은 영상은 이름 변경·위치 이동·삭제를 할 수 없습니다."
+
+
+def _nd(p):
+    return os.path.normcase(os.path.abspath(p))
+
+
+def _nested(a, b):
+    """두 폴더가 같거나 한쪽이 다른 쪽 안에 있으면 True"""
+    a, b = _nd(a), _nd(b)
+    if a == b:
+        return True
+    try:
+        c = os.path.commonpath([a, b])
+    except ValueError:
+        return False
+    return c == a or c == b
+
+
+def _inside(child, parent):
+    return _nested(child, parent) and _nd(child) != _nd(parent) and os.path.commonpath([_nd(child), _nd(parent)]) == _nd(parent)
+
+
+def _can_write(d):
+    """폴더에 파일을 만들 수 있는지(읽기 전용 공유 폴더는 False)"""
+    t = os.path.join(d, ".tlm-w-%d.tmp" % os.getpid())
+    try:
+        with open(t, "wb") as f:
+            f.write(b"")
+        os.remove(t)
+        return True
+    except OSError:
+        return False
+
+
+def get_profiles():
+    cfg = load_config()
+    out = [{"id": MAIN_ID, "name": "내 기록", "root": os.path.abspath(cfg["library"]), "shared": False, "store": ""}]
+    raw = cfg.get("profiles")
+    if isinstance(raw, list):
+        seen = {MAIN_ID}
+        for r in raw:
+            if not isinstance(r, dict):
+                continue
+            pid = str(r.get("id", ""))
+            if pid == MAIN_ID:
+                nm = str(r.get("name") or "").strip()[:40]
+                if nm:
+                    out[0]["name"] = nm
+                continue
+            if not re.fullmatch(r"p[0-9a-f]{6}", pid) or pid in seen or not r.get("root"):
+                continue
+            shared = bool(r.get("shared"))
+            store = os.path.abspath(str(r["store"])) if shared and r.get("store") else ""
+            if shared and not store:
+                continue
+            seen.add(pid)
+            root = os.path.abspath(str(r["root"]))
+            out.append({"id": pid, "name": str(r.get("name") or os.path.basename(root) or pid).strip()[:40],
+                        "root": root, "shared": shared, "store": store})
+    return out
+
+
+def save_profiles(profs):
+    cfg = load_config()
+    cfg["library"] = profs[0]["root"]
+    cfg["profiles"] = [{"id": p["id"], "name": p["name"], "root": p["root"], "shared": p["shared"], "store": p["store"]} for p in profs]
+    save_config(cfg)
+
+
+def prof_by_id(pid):
+    return next((p for p in get_profiles() if p["id"] == pid), None)
+
+
+def ns_join(prof, rel):
+    """프로필 안의 상대 경로를 화면·연결 정보에서 쓰는 이름으로 (내 기본 프로필은 그대로, 나머지는 @아이디/ 가 앞에 붙음)"""
+    if prof["id"] == MAIN_ID:
+        return rel
+    return "@%s/%s" % (prof["id"], rel) if rel else "@" + prof["id"]
+
+
+def split_ns(f):
+    """화면에서 온 경로 → (프로필, 프로필 안의 상대 경로)"""
+    f = str(f or "")
+    profs = get_profiles()
+    if f.startswith("@"):
+        pid, _, rest = f[1:].partition("/")
+        for p in profs:
+            if p["id"] == pid:
+                return p, rest
+    return profs[0], f
+
+
+def wroot(prof):
+    """이 프로필에서 쓰기가 일어나는 폴더 (공유받은 프로필은 내 저장 폴더)"""
+    return prof["store"] if prof["shared"] else prof["root"]
+
+
+def _store_dirs(profs):
+    return [p["store"] for p in profs if p["shared"] and p["store"]]
+
+
+def _prof_name(name, root, profs, skip_id=None):
+    nm = (name or "").strip() or os.path.basename(root.rstrip("\\/")) or "프로필"
+    nm = nm[:40]
+    if any(p["name"].lower() == nm.lower() and p["id"] != skip_id for p in profs):
+        raise SaveError(409, "같은 이름의 프로필이 이미 있습니다")
+    return nm
+
+
+def _check_root_free(path, profs, skip_id=None):
+    for q in profs:
+        if q["id"] == skip_id:
+            continue
+        if _nested(path, q["root"]) or (q["shared"] and _nested(path, q["store"])):
+            raise SaveError(409, "이미 연결된 폴더이거나 연결된 폴더와 겹칩니다 (프로필 '%s')" % q["name"])
+
+
+def profile_add(name, path, shared, store):
+    path = os.path.abspath(os.path.expanduser(str(path or "").strip().strip('"')))
+    if not os.path.isdir(path):
+        raise SaveError(404, "폴더를 찾을 수 없습니다")
+    profs = get_profiles()
+    _check_root_free(path, profs)
+    _check_backup_clear(path)
+    nm = _prof_name(name, path, profs)
+    pid = "p" + os.urandom(3).hex()
+    st = ""
+    if shared:
+        st = os.path.abspath(os.path.expanduser(str(store or "").strip().strip('"'))) if str(store or "").strip() \
+            else os.path.join(DATA_DIR, "shared", pid)
+        if _nested(st, path):
+            raise SaveError(400, "내 저장 폴더는 공유받은 폴더 밖의 다른 폴더여야 합니다")
+        _check_backup_clear(st)
+        for q in profs:
+            if _nested(st, q["root"]) and (q["shared"] or not _inside(st, q["root"])):
+                raise SaveError(409, "내 저장 폴더가 다른 프로필의 폴더와 겹칩니다 (프로필 '%s')" % q["name"])
+            if q["shared"] and _nested(st, q["store"]):
+                raise SaveError(409, "내 저장 폴더가 다른 프로필의 저장 폴더와 겹칩니다 (프로필 '%s')" % q["name"])
+        try:
+            os.makedirs(st, exist_ok=True)
+        except OSError:
+            raise SaveError(423, "내 저장 폴더를 만들 수 없습니다. 경로와 권한을 확인해 주세요.")
+        if not _can_write(st):
+            raise SaveError(423, "내 저장 폴더에 쓸 수 없습니다. 다른 폴더를 골라 주세요.")
+    elif not _can_write(path):
+        raise SaveError(423, "이 폴더에는 쓸 수 없습니다. 드라이브로 공유받은 읽기 전용 폴더라면 '공유받은 폴더입니다'를 체크해 주세요.")
+    profs.append({"id": pid, "name": nm, "root": path, "shared": bool(shared), "store": st})
+    save_profiles(profs)
+    return {"ok": True, "id": pid, "name": nm, "store": st}
+
+
+def profile_update(pid, name=None, path=None):
+    profs = get_profiles()
+    p = next((x for x in profs if x["id"] == pid), None)
+    if p is None:
+        raise SaveError(404, "프로필을 찾을 수 없습니다")
+    if name is not None:
+        p["name"] = _prof_name(name, p["root"], profs, pid)
+    if path:
+        path = os.path.abspath(os.path.expanduser(str(path).strip().strip('"')))
+        if not os.path.isdir(path):
+            raise SaveError(404, "폴더를 찾을 수 없습니다")
+        _check_root_free(path, profs, pid)
+        _check_backup_clear(path)
+        if p["shared"]:
+            if _nested(p["store"], path):
+                raise SaveError(400, "내 저장 폴더는 공유받은 폴더 밖의 다른 폴더여야 합니다")
+        elif not _can_write(path):
+            raise SaveError(423, "이 폴더에는 쓸 수 없습니다")
+        p["root"] = path
+    save_profiles(profs)
+    return {"ok": True}
+
+
+def profile_remove(pid):
+    profs = get_profiles()
+    if pid == MAIN_ID:
+        raise SaveError(400, "내 기본 프로필은 제거할 수 없습니다 (폴더는 '경로 변경'으로 바꿀 수 있습니다)")
+    p = next((x for x in profs if x["id"] == pid), None)
+    if p is None:
+        raise SaveError(404, "프로필을 찾을 수 없습니다")
+    profs = [x for x in profs if x["id"] != pid]
+    save_profiles(profs)
+    return {"ok": True, "store": p["store"]}
+
+
+def _sheet_names_of(path):
+    try:
+        with zipfile.ZipFile(path) as z:
+            wb = z.read("xl/workbook.xml").decode("utf-8-sig")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return []
+    return [nm for _, nm in _sheet_tags(wb)]
 
 
 # ------------------------------------------------------------------ xlsx 읽기 (표준 라이브러리)
@@ -489,10 +697,121 @@ def xlsx_write_cells(src, dst, sheet_name, writes):
                 zout.writestr(info, data, compress_type=info.compress_type)
 
 
+def backup_root():
+    """설정한 백업 폴더(없으면 None → 예전처럼 각 폴더 안의 .backup)"""
+    b = str(load_config().get("backup") or "").strip()
+    return os.path.abspath(os.path.expanduser(b)) if b else None
+
+
+def backup_dir(root):
+    """root(프로필의 쓰기 폴더)에 해당하는 백업 폴더. 백업 폴더를 정했으면 <백업 폴더>/<프로필 아이디>, 아니면 <root>/.backup"""
+    br = backup_root()
+    if not br:
+        return os.path.join(root, ".backup")
+    pid = next((p["id"] for p in get_profiles() if _nd(wroot(p)) == _nd(root)), "etc")
+    return os.path.join(br, pid)
+
+
+def _check_backup_clear(path):
+    """백업 폴더는 공유할 수 있는 폴더(프로필 폴더·내 저장 폴더) 밖에 있어야 합니다"""
+    br = backup_root()
+    if br and _nested(path, br):
+        raise SaveError(409, "백업 폴더와 겹치는 폴더입니다. 백업 폴더는 프로필 폴더·저장 폴더 밖의 다른 폴더여야 합니다.")
+
+
+def _legacy_backups(profs):
+    """백업 폴더를 정하기 전 방식(폴더 안 .backup, timeline-refs.json.bak, timeline-refs.removed.json)이 남아 있는 곳"""
+    out = []
+    for p in profs:
+        wr = wroot(p)
+        d = os.path.join(wr, ".backup")
+        items = []
+        if os.path.isdir(d):
+            items += [os.path.join(d, f) for f in os.listdir(d)]
+        for n in (REFS_NAME + ".bak", REMOVED_NAME):
+            if os.path.isfile(os.path.join(wr, n)):
+                items.append(os.path.join(wr, n))
+        if items:
+            out.append((p, items))
+    return out
+
+
+def backup_set(path, move_old):
+    path = os.path.abspath(os.path.expanduser(str(path or "").strip().strip('"')))
+    if not str(path).strip():
+        raise SaveError(400, "백업 폴더 경로를 입력해 주세요")
+    profs = get_profiles()
+    for p in profs:
+        for d in {p["root"], p["store"]} - {""}:
+            if _nested(path, d):
+                raise SaveError(409, "백업 폴더는 프로필 폴더·내 저장 폴더 밖의 다른 폴더여야 합니다 (겹치는 프로필 '%s')" % p["name"])
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        raise SaveError(423, "백업 폴더를 만들 수 없습니다. 경로와 권한을 확인해 주세요.")
+    if not _can_write(path):
+        raise SaveError(423, "백업 폴더에 쓸 수 없습니다. 다른 폴더를 골라 주세요.")
+    old = backup_root()
+    moved = 0
+    if move_old:
+        sources = list(_legacy_backups(profs))
+        if old and _nd(old) != _nd(path):
+            for p in profs:
+                d = os.path.join(old, p["id"])
+                if os.path.isdir(d):
+                    sources.append((p, [os.path.join(d, f) for f in os.listdir(d)]))
+        for p, items in sources:
+            dest = os.path.join(path, p["id"])
+            os.makedirs(dest, exist_ok=True)
+            for it in items:
+                tgt = os.path.join(dest, os.path.basename(it))
+                n = 1
+                while os.path.exists(tgt):
+                    n += 1
+                    tgt = os.path.join(dest, "%s.%d" % (os.path.basename(it), n))
+                try:
+                    shutil.move(it, tgt)
+                    moved += 1
+                except OSError:
+                    pass
+            for d in (os.path.join(wroot(p), ".backup"), os.path.join(old, p["id"]) if old else ""):
+                try:
+                    if d:
+                        os.rmdir(d)
+                except OSError:
+                    pass
+    cfg = {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    cfg["backup"] = path
+    save_config(cfg)
+    return {"ok": True, "moved": moved, "path": path}
+
+
+def setup_done():
+    if not backup_root():
+        raise SaveError(400, "백업 폴더를 먼저 정해 주세요")
+    cfg = {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    cfg["setup_done"] = True
+    save_config(cfg)
+    return {"ok": True}
+
+
 def backup_file(root, path):
-    """저장 직전에 원본을 library/.backup 에 복사 (파일당 최근 10개 유지)"""
-    bdir = os.path.join(root, ".backup")
-    os.makedirs(bdir, exist_ok=True)
+    """저장 직전에 원본을 백업 폴더에 복사 (파일당 최근 10개 유지). 백업 폴더를 정하지 않았으면 <폴더>/.backup"""
+    bdir = backup_dir(root)
+    try:
+        os.makedirs(bdir, exist_ok=True)
+    except OSError:
+        raise SaveError(423, "백업 폴더에 쓸 수 없습니다. 백업 폴더 연결(드라이브 등)을 확인해 주세요.")
     rel = os.path.relpath(path, root).replace(os.sep, "__")
     shutil.copy2(path, os.path.join(bdir, "%s.%s.bak" % (rel, time.strftime("%Y%m%d-%H%M%S"))))
     for old in sorted(glob.glob(os.path.join(glob.escape(bdir), glob.escape(rel) + ".*.bak")))[:-10]:
@@ -979,6 +1298,84 @@ def check_update(force=False):
     return dict(res, **data)
 
 
+
+# ------------------------------------------------------------------ 공유받은 영상에 내 타임라인 추가: 내 저장 폴더에 같은 경로·같은 시트 이름으로 따로 저장
+def _ensure_overlay(prof, rel, sheet):
+    """공유받은 영상(rel 문서의 sheet 시트)에 대응하는 '내 기록' 시트가 내 저장 폴더에 없으면 만듭니다(제목·주소·업로드일·재생 시간 복사)."""
+    src = os.path.normpath(os.path.join(prof["root"], rel))
+    if not src.startswith(prof["root"] + os.sep) or not src.lower().endswith(".xlsx") or not os.path.isfile(src):
+        raise SaveError(404, "공유받은 엑셀 파일을 찾을 수 없습니다")
+    store = prof["store"]
+    try:
+        os.makedirs(store, exist_ok=True)
+    except OSError:
+        raise SaveError(423, "내 저장 폴더를 사용할 수 없습니다. 경로와 권한을 확인해 주세요.")
+    spath = os.path.normpath(os.path.join(store, rel))
+    if os.path.isfile(spath) and sheet in _sheet_names_of(spath):
+        return
+    try:
+        sheets = read_xlsx_robust(src)
+    except PermissionError:
+        raise SaveError(423, "공유받은 엑셀을 읽을 수 없습니다. 잠시 뒤 다시 시도해 주세요.")
+    found = next(((c, l) for n, c, l in sheets if n == sheet), None)
+    if found is None:
+        raise SaveError(404, "시트를 찾을 수 없습니다")
+    v = parse_sheet(rel, sheet, found[0], found[1])
+    if v is None:
+        raise SaveError(400, "목록에서 제외된 시트(템플릿)에는 추가할 수 없습니다.")
+    if not v["url"]:
+        raise SaveError(400, "주소(B2)가 없는 영상에는 내 타임라인을 추가할 수 없습니다.")
+    if not os.path.isfile(spath):
+        create_workbook(store, posixpath.dirname(rel), posixpath.basename(rel))
+    dur = v["duration"] if v["duration"] else None
+    title = v["title"][:300]
+    try:
+        add_video_sheet(store, rel, sheet, title, v["url"], v["dateText"], dur)
+    except SaveError as ex:
+        if "일자" in ex.msg:
+            add_video_sheet(store, rel, sheet, title, v["url"], "", dur)
+        elif "재생 시간" in ex.msg:
+            add_video_sheet(store, rel, sheet, title, v["url"], v["dateText"], None)
+        else:
+            raise
+
+
+def _edit_target(f, own):
+    """항목 수정·키워드 수정: (쓸 폴더, 폴더 안 경로). 공유받은 타임라인은 막고, 내가 따로 쓴 것(own)만 내 저장 폴더에서 고칩니다."""
+    prof, rel = split_ns(f)
+    if not os.path.isdir(prof["root"]):
+        raise SaveError(404, "프로필 폴더를 찾을 수 없습니다 (연결이 끊겼을 수 있습니다)")
+    if prof["shared"]:
+        if not own:
+            raise SaveError(403, MSG_RO_ENTRY)
+        return prof["store"], rel
+    return prof["root"], rel
+
+
+def _add_target(f, sheet):
+    """타임라인 추가: (쓸 폴더, 경로, 내 기록 여부). 공유받은 영상이면 내 저장 폴더에 시트를 먼저 만듭니다."""
+    prof, rel = split_ns(f)
+    if not os.path.isdir(prof["root"]):
+        raise SaveError(404, "프로필 폴더를 찾을 수 없습니다 (연결이 끊겼을 수 있습니다)")
+    if prof["shared"]:
+        _ensure_overlay(prof, rel, sheet)
+        return prof["store"], rel, True
+    return prof["root"], rel, False
+
+
+def _video_target(f, sheet):
+    """영상 이름 변경·이동·삭제: 공유받은 영상은 막고, 내 저장 폴더에만 있는 영상은 그곳에서 처리합니다."""
+    prof, rel = split_ns(f)
+    if not os.path.isdir(prof["root"]):
+        raise SaveError(404, "프로필 폴더를 찾을 수 없습니다 (연결이 끊겼을 수 있습니다)")
+    if prof["shared"]:
+        src = os.path.join(prof["root"], rel)
+        if os.path.isfile(src) and sheet in _sheet_names_of(src):
+            raise SaveError(403, MSG_RO_VIDEO)
+        return prof, prof["store"], rel
+    return prof, prof["root"], rel
+
+
 # ------------------------------------------------------------------ 새 문서 / 새 영상 시트
 BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
 BAD_FILE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -1324,7 +1721,7 @@ def _remove_sheet_file(src, dst, name):
                 if n == idx:
                     return ""
                 if n > idx:
-                    body = re.sub(r'localSheetId="\d+"', 'localSheetId="%d"' % (n - 1), body, 1)
+                    body = re.sub(r'localSheetId="\d+"', 'localSheetId="%d"' % (n - 1), body, count=1)
             if (name + "!") in _xml_unesc(body) or ("'" + name + "'!") in _xml_unesc(body):
                 return ""
             return body
@@ -1338,7 +1735,7 @@ def _remove_sheet_file(src, dst, name):
                 if v is not None and v.isdigit():
                     n = int(v)
                     n = 0 if (n == idx or n >= left) else (n - 1 if n > idx else n)
-                    s = re.sub(r'\b%s="\d+"' % a, '%s="%d"' % (a, n), s, 1)
+                    s = re.sub(r'\b%s="\d+"' % a, '%s="%d"' % (a, n), s, count=1)
             return s
         wbxml = re.sub(r"<workbookView\b[^>]*/?>", wv, wbxml)
         if rid:
@@ -1411,7 +1808,7 @@ def _rename_sheet_file(src, dst, old, new, title):
             for n in zin.namelist():                      # 다른 시트의 수식이 이 이름을 쓰면 깨지므로 막습니다
                 if re.fullmatch(r"xl/worksheets/[^/]+\.xml", n) and _refs_sheet_name(zin.read(n).decode("utf-8-sig", "ignore"), old):
                     raise SaveError(409, "다른 시트의 수식이 이 시트 이름을 쓰고 있어 이름을 바꿀 수 없습니다")
-            newtag = re.sub(r'\bname="[^"]*"', lambda _m: 'name="%s"' % _attr_esc(new), hit.group(0), 1)
+            newtag = re.sub(r'\bname="[^"]*"', lambda _m: 'name="%s"' % _attr_esc(new), hit.group(0), count=1)
             wbxml = wbxml[:hit.start()] + newtag + wbxml[hit.end():]
 
             def dn(m):
@@ -1560,14 +1957,14 @@ def move_video_sheet(root, rel, sheet, dest_rel):
 
 
 def _save_refs_edit(root, fn):
-    """timeline-refs.json을 읽어 fn(refs)->(바뀜 여부, removed)로 고친 뒤 저장합니다."""
-    refs = load_refs(root)
+    """연결 정보(여러 프로필의 timeline-refs.json을 합친 것)를 fn(refs)->(바뀜 여부, removed)로 고친 뒤 나눠 저장합니다."""
+    refs = all_refs()
     changed, removed = fn(refs)
     if changed:
-        save_refs(root, strip_refs(refs))
+        save_all_refs(refs)
         if removed:
             try:
-                archive_removed(root, removed)
+                archive_removed(library_root(), removed)
             except OSError:
                 pass
     return changed
@@ -1642,7 +2039,7 @@ IGN_EXT = {
 }
 
 
-def list_ignored(root, limit=200):
+def list_ignored(root, limit=200, excl=()):
     """라이브러리 안에 있지만 읽지 않는 파일과 그 이유 (이름·확장자 때문에 안 보이는 경우를 찾기 위함)"""
     out = []
     for dp, dn, fn in os.walk(root):
@@ -1652,7 +2049,9 @@ def list_ignored(root, limit=200):
         if ".backup" in comps:
             dn[:] = []
             continue
-        dn[:] = sorted(dn)
+        dn[:] = sorted(d for d in dn if not (dp == root and d == REF_DIR) and not any(_nd(os.path.join(dp, d)) == _nd(x) for x in excl))
+        if excl and any(_nd(dp) == _nd(x) for x in excl):
+            continue
         for f in sorted(fn):
             low = f.lower()
             ext = os.path.splitext(low)[1]
@@ -1680,10 +2079,10 @@ def list_ignored(root, limit=200):
 _TPL_LOWER = {t.lower() for t in TEMPLATE_FILES}
 
 
-def list_xlsx(root):
+def list_xlsx(root, excl=()):
     out = []
     for dp, dn, fn in os.walk(root):
-        dn[:] = sorted(d for d in dn if not d.startswith("."))
+        dn[:] = sorted(d for d in dn if not d.startswith(".") and not (dp == root and d == REF_DIR) and not any(_nd(os.path.join(dp, d)) == _nd(x) for x in excl))
         for f in sorted(fn):
             if f.lower().endswith(".xlsx") and not f.startswith("~$") and not f.startswith("."):
                 if dp == root and f.lower() in _TPL_LOWER:
@@ -1696,9 +2095,9 @@ def rel_posix(root, path):
     return os.path.relpath(path, root).replace(os.sep, "/")
 
 
-def library_stamp(root):
+def library_stamp(root, excl=()):
     parts = []
-    for p in list_xlsx(root):
+    for p in list_xlsx(root, excl):
         try:
             st = os.stat(p)
             parts.append((p, st.st_mtime_ns, st.st_size))
@@ -1729,17 +2128,17 @@ def _diagnose(name, cells, v):
     return {"name": name, "status": "skip", "note": "제외 (제목·주소·타임스탬프가 모두 비어 있음)"}
 
 
-def load_library():
-    root = library_root()
+def _scan_root(root, prefix="", excl=()):
+    """root 안의 엑셀을 읽어 파일 목록을 만듭니다. 경로·영상 키에는 prefix(프로필 표시)가 붙습니다."""
     files = []
-    for p in list_xlsx(root):
-        rel = rel_posix(root, p)
+    for p in list_xlsx(root, excl):
+        rel = prefix + rel_posix(root, p)
         try:
             st = os.stat(p)
             sig = (st.st_mtime_ns, st.st_size)
             with LOCK:
                 hit = CACHE.get(p)
-            if hit and hit[0] == sig:
+            if hit and hit[0] == sig and hit[4] == rel:
                 videos, skipped_names, diag = hit[1], hit[2], hit[3]
             else:
                 videos, skipped_names, diag = [], [], []
@@ -1751,7 +2150,7 @@ def load_library():
                         skipped_names.append(name)
                     diag.append(_diagnose(name, cells, v))
                 with LOCK:
-                    CACHE[p] = (sig, videos, skipped_names, diag)
+                    CACHE[p] = (sig, videos, skipped_names, diag, rel)
             files.append({"path": rel, "videos": videos, "skipped": skipped_names, "sheets": diag})
         except zipfile.BadZipFile:
             files.append({"path": rel, "videos": [], "error": "아직 동기화 중이거나 손상된 파일입니다(드라이브 동기화가 끝나면 자동으로 다시 읽습니다)."})
@@ -1759,8 +2158,101 @@ def load_library():
             files.append({"path": rel, "videos": [], "error": "파일을 읽을 수 없습니다. 엑셀을 저장하고 닫은 뒤 다시 시도해 주세요."})
         except Exception as ex:  # 깨진 파일 등
             files.append({"path": rel, "videos": [], "error": "읽기 실패: %s" % ex})
-    return {"root": root, "files": files, "stamp": library_stamp(root), "version": APP_VERSION,
-            "template": find_template_file(root), "ignored": list_ignored(root)}
+    return files
+
+
+def _own_keys(v):
+    """내가 따로 저장한 타임라인의 항목 키: 공유받은 항목의 키와 겹치지 않게 '초#o번호' 형식으로 만듭니다."""
+    seen = {}
+    for e in sorted((e for e in v["entries"] if not e["bad"]), key=lambda e: (e["sec"], e["row"])):
+        n = seen.get(e["sec"], 0)
+        seen[e["sec"]] = n + 1
+        e["key"] = "%d#o%d" % (e["sec"], n)
+        e["own"] = True
+    for e in v["entries"]:
+        if e["bad"]:
+            e["key"] = "bad#o%d" % e["row"]
+            e["own"] = True
+
+
+def _merge_shared(src_files, st_files):
+    """공유받은 폴더(읽기 전용)의 파일과 내 저장 폴더의 파일을 같은 경로·같은 시트 이름끼리 한 영상으로 합칩니다."""
+    out = {}
+    for f in src_files:
+        g = dict(f)
+        g["shared"] = True
+        g["videos"] = []
+        for v in f.get("videos", []):
+            nv = copy.deepcopy(v)
+            nv["ro"] = True
+            g["videos"].append(nv)
+        out[f["path"]] = g
+    for sf in st_files:
+        path = sf["path"]
+        g = out.get(path)
+        if sf.get("error"):
+            if g is None:
+                out[path] = {"path": path, "videos": [], "error": "내 기록 파일: " + sf["error"], "shared": True}
+            else:
+                g["warn"] = "내 추가 기록 파일을 읽지 못했습니다: " + sf["error"]
+            continue
+        if g is None:
+            g = out[path] = {"path": path, "videos": [], "skipped": [], "sheets": sf.get("sheets", []), "shared": True}
+        byname = {v["sheet"]: v for v in g["videos"] if v.get("ro")}
+        for ov in sf.get("videos", []):
+            ov = copy.deepcopy(ov)
+            _own_keys(ov)
+            sv = byname.get(ov["sheet"])
+            if sv is not None:
+                valid = [e for e in sv["entries"] if not e["bad"]] + [e for e in ov["entries"] if not e["bad"]]
+                bad = [e for e in sv["entries"] if e["bad"]] + [e for e in ov["entries"] if e["bad"]]
+                valid.sort(key=lambda e: (e["sec"], 1 if e.get("own") else 0, e["row"]))
+                sv["entries"] = valid + bad
+                sv["hasOwn"] = True
+            else:
+                ov["ro"] = False
+                g["videos"].append(ov)
+    return [out[k] for k in sorted(out)]
+
+
+def library_stamp_all():
+    profs = get_profiles()
+    excl = _store_dirs(profs)
+    h = hashlib.md5()
+    for p in profs:
+        h.update(library_stamp(p["root"], excl).encode())
+        if p["shared"]:
+            h.update(library_stamp(p["store"]).encode())
+    return h.hexdigest()
+
+
+def load_library():
+    library_root()
+    profs = get_profiles()
+    excl = _store_dirs(profs)
+    files, ignored, info = [], [], []
+    for p in profs:
+        prefix = "" if p["id"] == MAIN_ID else "@%s/" % p["id"]
+        has_root = os.path.isdir(p["root"])
+        src = _scan_root(p["root"], prefix, excl) if has_root else []
+        if p["shared"]:
+            st = _scan_root(p["store"], prefix) if os.path.isdir(p["store"]) else []
+            pf = _merge_shared(src, st)
+        else:
+            pf = [dict(f) for f in src]
+        for f in pf:
+            f["profile"] = p["id"]
+        files += pf
+        if has_root and len(ignored) < 200:
+            for it in list_ignored(p["root"], 200 - len(ignored), excl):
+                ignored.append(dict(it, path=prefix + it["path"]))
+        info.append({"id": p["id"], "name": p["name"], "root": p["root"], "shared": p["shared"], "store": p["store"],
+                     "missing": not has_root, "files": len(pf), "videos": sum(len(f.get("videos", [])) for f in pf)})
+    return {"root": profs[0]["root"], "files": files, "stamp": library_stamp_all(), "version": APP_VERSION,
+            "template": find_template_file(profs[0]["root"]), "ignored": ignored, "profiles": info,
+            "setupDone": bool(load_config().get("setup_done")),
+            "backup": {"root": backup_root() or "", "suggest": os.path.join(APP_DIR, "backup"),
+                       "legacy": bool(_legacy_backups(profs)), "dataDir": os.path.join(DATA_DIR, "shared")}}
 
 
 # ------------------------------------------------------------------ 참고자료 저장소 (timeline-refs.json)
@@ -1898,7 +2390,12 @@ def save_refs(root, refs):
         json.dump(refs, f, ensure_ascii=False, indent=2)
     if os.path.exists(path):
         try:
-            with open(path, "rb") as a, open(path + ".bak", "wb") as b:
+            bk = path + ".bak"
+            if backup_root():
+                bd = backup_dir(root)
+                os.makedirs(bd, exist_ok=True)
+                bk = os.path.join(bd, REFS_NAME + ".bak")
+            with open(path, "rb") as a, open(bk, "wb") as b:
                 b.write(a.read())
         except OSError:
             pass
@@ -1990,7 +2487,11 @@ def tidy_refs(refs, lib, root):
 
 
 def archive_removed(root, removed):
-    path = os.path.join(root, REMOVED_NAME)
+    if backup_root():
+        os.makedirs(backup_dir(root), exist_ok=True)
+        path = os.path.join(backup_dir(root), REMOVED_NAME)
+    else:
+        path = os.path.join(root, REMOVED_NAME)
     try:
         with open(path, "r", encoding="utf-8") as f:
             d = json.load(f)
@@ -2006,33 +2507,306 @@ def archive_removed(root, removed):
     os.replace(tmp, path)
 
 
+def _unns_lib(lib, prof):
+    """한 프로필의 파일만 모아 경로·영상 키에서 @아이디/ 를 뗀 라이브러리 보기 (그 프로필의 timeline-refs.json과 맞춰 보려고)"""
+    pre = "@%s/" % prof["id"]
+    files = []
+    for f in lib["files"]:
+        if f.get("profile") != prof["id"]:
+            continue
+        g = dict(f)
+        g["path"] = f["path"][len(pre):]
+        g["videos"] = [dict(v, key=v["key"][len(pre):]) for v in f.get("videos", [])]
+        files.append(g)
+    return {"files": files}
+
+
+def _cleanup_one(p, lib, profs):
+    wr = wroot(p)
+    if not os.path.isfile(refs_path(wr)):
+        return
+    with open(refs_path(wr), "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    refs = strip_refs(raw if isinstance(raw, dict) and isinstance(raw.get("videos"), dict) else {"videos": {}})
+    held = []
+    if p["id"] == MAIN_ID:
+        # 다른 프로필의 폴더가 연결되지 않았거나(드라이브 끊김 등) 읽지 못한 동안에는 그쪽 영상의 즐겨찾기를 지우지 않습니다.
+        info = {x["id"]: x for x in lib.get("profiles", [])}
+        bad_pre = []
+        for q in profs[1:]:
+            x = info.get(q["id"]) or {}
+            if x.get("missing") or not x.get("files") or any(f.get("error") for f in lib["files"] if f.get("profile") == q["id"]):
+                bad_pre.append("@%s/" % q["id"])
+        bm = refs.get("bookmarks")
+        if bm and bm.get("items") and bad_pre:
+            held = [b for b in bm["items"] if any(str(b.get("v", "")).startswith(x) for x in bad_pre)]
+            bm["items"] = [b for b in bm["items"] if b not in held]
+        view = {"files": [f for f in lib["files"] if f.get("profile") == MAIN_ID or not f.get("error")]}
+    else:
+        view = _unns_lib(lib, p)
+    new, removed = tidy_refs(refs, view, p["root"])
+    if new is None:
+        print("정리 건너뜀(%s): %s" % (p["name"], removed))
+        return
+    n = sum(len(v) for v in removed.values())
+    if not n:
+        return
+    if held:
+        new.setdefault("bookmarks", {"folders": (refs.get("bookmarks") or {}).get("folders", []), "items": []})["items"].extend(held)
+    archive_removed(wr, removed)                          # 보관을 먼저 — 실패하면 정리하지 않음
+    save_refs(wr, strip_refs(new))
+    print("timeline-refs.json 정리(%s): %d개 항목을 보관 파일(%s)로 옮겼습니다." % (p["name"], n, REMOVED_NAME))
+
+
 def cleanup_on_exit():
-    """종료할 때: 현재 엑셀 상태를 읽어 timeline-refs.json의 흔적을 정리. 걷어낸 것은 timeline-refs.removed.json에 보관."""
+    """종료할 때: 현재 엑셀 상태를 읽어 각 프로필의 timeline-refs.json 흔적을 정리. 걷어낸 것은 timeline-refs.removed.json에 보관."""
     try:
-        root = library_root()
-        if not os.path.isfile(refs_path(root)):
-            return
-        with open(refs_path(root), "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        refs = strip_refs(raw if isinstance(raw, dict) and isinstance(raw.get("videos"), dict) else {"videos": {}})
-        new, removed = tidy_refs(refs, load_library(), root)
-        if new is None:
-            print("정리 건너뜀: %s" % removed)
-            return
-        n = sum(len(v) for v in removed.values())
-        if not n:
-            print("정리할 흔적이 없습니다.")
-            return
-        archive_removed(root, removed)                    # 보관을 먼저 — 실패하면 정리하지 않음
-        save_refs(root, strip_refs(new))
-        print("timeline-refs.json 정리: %d개 항목을 보관 파일(%s)로 옮겼습니다." % (n, REMOVED_NAME))
+        profs = get_profiles()
+        lib = load_library()
+        for p in profs:
+            try:
+                _cleanup_one(p, lib, profs)
+            except Exception as ex:
+                print("종료 정리 실패(%s, 무시): %s" % (p["name"], ex))
     except Exception as ex:                               # 정리가 실패해도 종료는 막지 않음
         print("종료 정리 실패(무시): %s" % ex)
 
 
-def registered_paths(root):
+def _clean_colors(d):
+    out = {}
+    for k, c in (d or {}).items():
+        if isinstance(c, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", c):
+            out[str(k).strip().lower()] = c.lower()
+    return out
+
+
+def _src_refs(p):
+    """공유받은 폴더에 있는 공유한 사람의 timeline-refs.json (읽기만 합니다. 쓰지도 지우지도 않습니다)"""
+    if p["shared"] and os.path.isdir(p["root"]):
+        return load_refs(p["root"])
+    return {"version": 1, "videos": {}}
+
+
+def _bm_pids(profs):
+    return {p["id"] for p in profs[1:]}
+
+
+def _bm_prof(fid, pids):
+    """즐겨찾기 폴더 id가 어느 프로필 것인지: 프로필 맨 위 폴더(id=프로필 id)·그 아래(프로필id-…)는 그 프로필, 나머지는 기본 프로필"""
+    if fid in pids:
+        return fid
+    for pid in pids:
+        if fid.startswith(pid + "-"):
+            return pid
+    return MAIN_ID
+
+
+def all_refs():
+    """모든 프로필의 연결 정보를 한 덩어리로 합칩니다.
+    - 기본 프로필은 그대로, 나머지는 영상 키·아이콘 키에 @아이디/ 가 붙고 참고자료 경로는 절대 경로로 바뀝니다.
+    - 공유받은 폴더에 공유한 사람의 timeline-refs.json이 있으면 참고자료·아이콘·키워드 색을 읽기 전용(ro)으로 아래에 깝니다(내 것이 우선).
+    - 키워드 색은 기본 프로필 것이 keywordColors, 나머지는 pcolors[프로필 id].
+    - 즐겨찾기는 프로필마다 따로 저장하고, 화면에는 프로필 이름의 맨 위 폴더(id=프로필 id) 아래에 붙여 한 트리로 보여 줍니다."""
+    profs = get_profiles()
+    out = load_refs(wroot(profs[0]))
+    pcolors = {}
+    extra_f, extra_i = [], []
+    for p in profs[1:]:
+        wr = wroot(p)
+        r = load_refs(wr)
+        src = _src_refs(p)
+        for vk in set(src.get("videos", {})) | set(r.get("videos", {})):
+            merged = {}
+            for ek, lst in ((src.get("videos", {}).get(vk) or {}).get("refs") or {}).items():
+                for ref in lst:
+                    if ref.get("path"):
+                        merged.setdefault(ek, []).append({"label": str(ref.get("label", "")), "path": resolve_stored(p["root"], str(ref["path"])), "ro": True})
+            nv = json.loads(json.dumps(r.get("videos", {}).get(vk) or {}))
+            for ek, lst in (nv.get("refs") or {}).items():
+                for ref in lst:
+                    ref["path"] = resolve_stored(wr, str(ref.get("path", "")))
+                    merged.setdefault(ek, []).append(ref)
+            if merged:
+                nv["refs"] = merged
+                out["videos"][ns_join(p, vk)] = nv
+            elif nv:
+                out["videos"][ns_join(p, vk)] = nv
+        icons = dict(src.get("icons") or {})
+        icons.update(r.get("icons") or {})
+        for k, val in icons.items():
+            kind, sep, rest = str(k).partition(":")
+            if sep:
+                out.setdefault("icons", {})[kind + ":" + ns_join(p, rest)] = val
+        col = _clean_colors(src.get("keywordColors"))
+        col.update(_clean_colors(r.get("keywordColors")))
+        if col:
+            pcolors[p["id"]] = col
+        bm = r.get("bookmarks") or {}
+        extra_f.append({"id": p["id"], "name": p["name"], "parent": ""})
+        for f in bm.get("folders", []):
+            extra_f.append({"id": p["id"] + "-" + f["id"], "name": f["name"], "parent": (p["id"] + "-" + f["parent"]) if f.get("parent") else p["id"]})
+        for b in bm.get("items", []):
+            vk = str(b.get("v", ""))
+            if vk.startswith("@main/"):
+                vk = vk[6:]
+            elif not vk.startswith("@"):
+                vk = ns_join(p, vk)
+            extra_i.append(dict(b, id=p["id"] + "-" + b["id"], v=vk, folder=(p["id"] + "-" + b["folder"]) if b.get("folder") else p["id"]))
+    if pcolors:
+        out["pcolors"] = pcolors
+    if extra_f:
+        bm = out.setdefault("bookmarks", {"folders": [], "items": []})
+        bm["folders"] = list(bm.get("folders", [])) + extra_f
+        bm["items"] = list(bm.get("items", [])) + extra_i
+    return annotate(profs[0]["root"], out)
+
+
+def save_all_refs(body):
+    """화면에서 온 합쳐진 연결 정보를 프로필별 timeline-refs.json으로 나눠 저장합니다(바뀐 프로필만 씀).
+    공유한 사람의 것(읽기 전용)은 내 저장 폴더에 되쓰지 않습니다. 즐겨찾기는 영상이 속한 프로필 쪽에 저장합니다."""
+    profs = get_profiles()
+    main = profs[0]
+    pids = _bm_pids(profs)
+    clean = strip_refs(body)
+    srcs = {p["id"]: _src_refs(p) for p in profs[1:] if p["shared"]}
+    parts = {p["id"]: {"version": 1, "videos": {}} for p in profs}
+    for vk, v in clean["videos"].items():
+        p, k = split_ns(vk)
+        if p["id"] != MAIN_ID:
+            sv = ((srcs.get(p["id"]) or {}).get("videos", {}).get(k) or {}).get("refs") or {}
+            for ek in list((v.get("refs") or {})):
+                lst = []
+                skip = {(_nd(resolve_stored(p["root"], str(x.get("path", "")))), str(x.get("label", ""))) for x in sv.get(ek, [])}
+                for r in v["refs"][ek]:
+                    if (_nd(r["path"]), r["label"]) in skip:
+                        continue                                  # 공유한 사람의 참고자료는 내 폴더에 복사해 저장하지 않음
+                    r["path"] = to_stored(wroot(p), resolve_stored(wroot(main), r["path"]))
+                    lst.append(r)
+                if lst:
+                    v["refs"][ek] = lst
+                else:
+                    del v["refs"][ek]
+            if not v.get("refs") and not v.get("duration"):
+                continue
+            if not v.get("refs"):
+                v.pop("refs", None)
+        parts[p["id"]]["videos"][k] = v
+    for k, val in (clean.get("icons") or {}).items():
+        kind, sep, rest = k.partition(":")
+        if not sep:
+            continue
+        p, r2 = split_ns(rest)
+        if p["id"] != MAIN_ID and ((srcs.get(p["id"]) or {}).get("icons") or {}).get(kind + ":" + r2) == val:
+            continue
+        parts[p["id"]].setdefault("icons", {})[kind + ":" + r2] = val
+    if clean.get("keywordColors"):
+        parts[MAIN_ID]["keywordColors"] = clean["keywordColors"]
+    pc = body.get("pcolors") if isinstance(body.get("pcolors"), dict) else {}
+    for pid, cols in pc.items():
+        if pid in pids and isinstance(cols, dict):
+            c = _clean_colors(cols)
+            base = _clean_colors((srcs.get(pid) or {}).get("keywordColors"))
+            c = {k: v for k, v in c.items() if base.get(k) != v}
+            if c:
+                parts[pid]["keywordColors"] = c
+    bm = clean.get("bookmarks")
+    if bm:
+        fo = {pid: [] for pid in parts}
+        it = {pid: [] for pid in parts}
+        byid = {f["id"]: f for f in bm["folders"]}
+        memo = {}
+
+        def fprof(fid):                                           # 새로 만든 폴더(접두사 없음)는 부모를 따라 프로필이 정해집니다
+            if not fid:
+                return MAIN_ID
+            if fid not in memo:
+                r = _bm_prof(fid, pids)
+                if r == MAIN_ID and fid in byid and byid[fid]["parent"]:
+                    r = fprof(byid[fid]["parent"])
+                memo[fid] = r
+            return memo[fid]
+        for f in bm["folders"]:
+            if f["id"] in pids:
+                continue                                          # 프로필 맨 위 폴더는 화면용 가짜 폴더
+            pid = fprof(f["id"])
+            par = f["parent"]
+            if pid == MAIN_ID:
+                fo[pid].append({"id": f["id"], "name": f["name"], "parent": "" if fprof(par) != MAIN_ID else par})
+            else:
+                fid2 = f["id"][len(pid) + 1:] if f["id"].startswith(pid + "-") else f["id"]
+                fo[pid].append({"id": fid2, "name": f["name"], "parent": par[len(pid) + 1:] if par.startswith(pid + "-") else ""})
+        for b in bm["items"]:
+            vp = split_ns(b["v"])[0]["id"] if b["v"].startswith("@") else MAIN_ID
+            if vp not in parts:
+                vp = MAIN_ID
+            fid = b["folder"] if b["folder"] and fprof(b["folder"]) == vp and b["folder"] not in pids else ""
+            if vp == MAIN_ID:
+                it[vp].append(dict(b, folder=fid))
+            else:
+                nb = dict(b)
+                nb["id"] = b["id"][len(vp) + 1:] if b["id"].startswith(vp + "-") else b["id"]
+                nb["v"] = b["v"][len("@%s/" % vp):]
+                nb["folder"] = (fid[len(vp) + 1:] if fid.startswith(vp + "-") else fid) if fid else ""
+                it[vp].append(nb)
+        for pid in parts:
+            cb = clean_bookmarks({"folders": fo[pid], "items": it[pid]})
+            if cb:
+                parts[pid]["bookmarks"] = cb
+    for p in profs:
+        new = parts[p["id"]]
+        if p["shared"] and not os.path.isdir(p["store"]):
+            continue
+        if new != strip_refs(load_refs(wroot(p))):
+            save_refs(wroot(p), new)
+
+
+def _safe_part(name, default="영상"):
+    t = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(name)).strip(" .")
+    return (t or default)[:60]
+
+
+def ref_place(abs_path, key, mode):
+    """참고자료 파일을 연결할 때의 최종 경로를 정합니다.
+    - 이미 그 영상이 속한 프로필 폴더 안(공유받은 폴더면 원본 폴더도 포함)의 파일이면 그대로 연결(inside=True).
+    - 밖의 파일이면 mode 'link'(원래 위치를 가리킴, 절대 경로가 저장됨) 또는 'copy'(프로필 폴더/참고자료/ 로 복사)를 따릅니다. mode 가 비어 있으면 inside=False 만 알려 줍니다."""
+    p = abs_path.strip().strip('"')
+    if not os.path.isfile(p):
+        raise SaveError(404, "해당 경로에 파일이 없습니다")
+    p = os.path.abspath(p)
+    prof, k = split_ns(key.split("::")[0] if "::" in key else key)
+    sheet = key.split("::", 1)[1] if "::" in key else ""
+    wr = wroot(prof)
+    main = get_profiles()[0]
+
+    def conv(q):                                    # 화면이 쓰는 경로 형식: 기본 프로필은 저장 형식(안이면 상대), 나머지는 절대
+        return to_stored(main["root"], q) if prof["id"] == MAIN_ID else q
+
+    def under(root):
+        try:
+            return os.path.normcase(os.path.commonpath([os.path.abspath(root), p])) == os.path.normcase(os.path.abspath(root))
+        except ValueError:
+            return False
+    inside = under(wr) or (prof["shared"] and under(prof["root"]))
+    if inside or mode == "link":
+        return {"inside": bool(inside), "path": conv(p), "name": os.path.basename(p), "copied": False}
+    if mode != "copy":
+        return {"inside": False}
+    if not os.path.isdir(wr):
+        raise SaveError(404, "프로필 폴더를 찾을 수 없습니다")
+    dest_dir = os.path.join(wr, REF_DIR, _safe_part(sheet or os.path.basename(k)))
+    os.makedirs(dest_dir, exist_ok=True)
+    base, ext = os.path.splitext(os.path.basename(p))
+    dest, n = os.path.join(dest_dir, base + ext), 1
+    while os.path.exists(dest):
+        n += 1
+        dest = os.path.join(dest_dir, "%s (%d)%s" % (base, n, ext))
+    shutil.copy2(p, dest)
+    return {"inside": False, "path": conv(dest), "name": os.path.basename(p), "copied": True, "to": os.path.relpath(dest, wr).replace(os.sep, "/")}
+
+
+def registered_paths(root=None):
     out = set()
-    for v in load_refs(root).get("videos", {}).values():
+    for v in all_refs().get("videos", {}).values():
         for lst in v.get("refs", {}).values():
             for r in lst:
                 out.add(r.get("path"))
@@ -2048,12 +2822,13 @@ try:
 except Exception:
     print(json.dumps({"error": "tk"})); sys.exit(0)
 mode, init = sys.argv[1], sys.argv[2]
+title = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "폴더 선택"
 root = tk.Tk(); root.withdraw()
 try: root.attributes("-topmost", True)
 except Exception: pass
 root.update()
 if mode == "folder":
-    r = filedialog.askdirectory(initialdir=init, parent=root, title="라이브러리 폴더 선택")
+    r = filedialog.askdirectory(initialdir=init, parent=root, title=title)
     out = [r] if r else []
 elif mode == "xlsx":
     r = filedialog.askopenfilename(initialdir=init, parent=root, title="불러올 엑셀 선택", filetypes=[("엑셀 문서", "*.xlsx")])
@@ -2066,10 +2841,10 @@ print(json.dumps({"paths": out}, ensure_ascii=False))
 '''
 
 
-def pick_dialog(mode, init):
+def pick_dialog(mode, init, title=""):
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     try:
-        r = subprocess.run([sys.executable, "-c", PICK_CODE, mode, init], capture_output=True, env=env, timeout=600)
+        r = subprocess.run([sys.executable, "-c", PICK_CODE, mode, init, title], capture_output=True, env=env, timeout=600)
         return json.loads(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
     except Exception:
         return {"error": "tk"}
@@ -2136,10 +2911,9 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/update":
                 return self._json(check_update((q.get("force") or [""])[0] == "1"))
             if u.path == "/api/stamp":
-                return self._json({"stamp": library_stamp(library_root())})
+                return self._json({"stamp": library_stamp_all()})
             if u.path == "/api/refs":
-                root = library_root()
-                return self._json(annotate(root, load_refs(root)))
+                return self._json(all_refs())
             if u.path == "/api/file":
                 return self._serve_ref_file((q.get("p") or [""])[0])
             if u.path.startswith("/api/"):
@@ -2204,11 +2978,12 @@ class Handler(BaseHTTPRequestHandler):
         root = library_root()
         try:
             if u == "/api/refs":
-                save_refs(root, strip_refs(body))
-                return self._json(annotate(root, load_refs(root)))
+                save_all_refs(body)
+                return self._json(all_refs())
             if u == "/api/entry/save":
                 try:
-                    save_entry_text(root, str(body.get("file", "")), str(body.get("sheet", "")),
+                    wr, rel = _edit_target(str(body.get("file", "")), bool(body.get("own")))
+                    save_entry_text(wr, rel, str(body.get("sheet", "")),
                                     int(body.get("row")), str(body.get("text", "")), str(body.get("expected", "")))
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
@@ -2218,22 +2993,29 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(kws, list):
                     return self._err(400, "잘못된 요청입니다")
                 try:
-                    r = add_entry(root, str(body.get("file", "")), str(body.get("sheet", "")),
-                                  str(body.get("time", "")), str(body.get("text", "")), kws)
+                    sheet = str(body.get("sheet", ""))
+                    wr, rel, own = _add_target(str(body.get("file", "")), sheet)
+                    r = add_entry(wr, rel, sheet, str(body.get("time", "")), str(body.get("text", "")), kws)
+                    r["own"] = own
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
                 return self._json(r)
             if u == "/api/video/add":
                 try:
-                    r = add_video_sheet(root, str(body.get("file", "")), str(body.get("sheet", "")), str(body.get("title", "")),
+                    prof, rel = split_ns(str(body.get("file", "")))
+                    if prof["shared"]:
+                        raise SaveError(403, MSG_RO_ADD)
+                    r = add_video_sheet(prof["root"], rel, str(body.get("sheet", "")), str(body.get("title", "")),
                                         str(body.get("url", "")), str(body.get("date", "")), body.get("duration"))
+                    r["key"] = ns_join(prof, r["key"])
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
                 return self._json(r)
             if u == "/api/video/delete":
                 try:
                     f, sh = str(body.get("file", "")), str(body.get("sheet", ""))
-                    r = delete_video_sheet(root, f, sh)
+                    prof, wr, rel = _video_target(f, sh)
+                    r = delete_video_sheet(wr, rel, sh)
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
                 try:
@@ -2244,7 +3026,9 @@ class Handler(BaseHTTPRequestHandler):
             if u == "/api/video/rename":
                 try:
                     f, sh = str(body.get("file", "")), str(body.get("sheet", ""))
-                    r = rename_video_sheet(root, f, sh, str(body.get("name", "")), str(body.get("title", "")))
+                    prof, wr, rel = _video_target(f, sh)
+                    r = rename_video_sheet(wr, rel, sh, str(body.get("name", "")), str(body.get("title", "")))
+                    r["key"] = ns_join(prof, r["key"])
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
                 try:
@@ -2255,7 +3039,12 @@ class Handler(BaseHTTPRequestHandler):
             if u == "/api/video/move":
                 try:
                     f, sh = str(body.get("file", "")), str(body.get("sheet", ""))
-                    r = move_video_sheet(root, f, sh, str(body.get("dest", "")))
+                    prof, wr, rel = _video_target(f, sh)
+                    dprof, drel = split_ns(str(body.get("dest", "")))
+                    if dprof["id"] != prof["id"]:
+                        raise SaveError(400, "다른 프로필로는 옮길 수 없습니다")
+                    r = move_video_sheet(wr, rel, sh, drel)
+                    r["key"] = ns_join(prof, r["key"])
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
                 try:
@@ -2265,7 +3054,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(r)
             if u == "/api/doc/create":
                 try:
-                    r = create_workbook(root, str(body.get("folder", "")), str(body.get("name", "")))
+                    prof, rel = split_ns(str(body.get("folder", "")))
+                    if prof["shared"]:
+                        raise SaveError(403, MSG_RO_ADD)
+                    r = create_workbook(prof["root"], rel, str(body.get("name", "")))
+                    r["path"] = ns_join(prof, r["path"])
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
                 return self._json(r)
@@ -2279,7 +3072,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(kws, list) or not isinstance(exp, list):
                     return self._err(400, "잘못된 요청입니다")
                 try:
-                    save_entry_keywords(root, str(body.get("file", "")), str(body.get("sheet", "")),
+                    wr, rel = _edit_target(str(body.get("file", "")), bool(body.get("own")))
+                    save_entry_keywords(wr, rel, str(body.get("sheet", "")),
                                         int(body.get("row")), kws, exp)
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
@@ -2287,13 +3081,18 @@ class Handler(BaseHTTPRequestHandler):
             if u == "/api/pick-file":
                 r = pick_dialog("files", root)
                 if "paths" in r:
-                    r["files"] = [{"path": to_stored(root, p), "name": os.path.basename(p)} for p in r["paths"]]
+                    r["files"] = [{"path": to_stored(root, p), "abs": os.path.abspath(p), "name": os.path.basename(p)} for p in r["paths"]]
                 return self._json(r)
             if u == "/api/normalize":
                 p = str(body.get("path", "")).strip().strip('"')
                 if not os.path.isfile(p):
                     return self._err(404, "해당 경로에 파일이 없습니다")
-                return self._json({"path": to_stored(root, p), "name": os.path.basename(p)})
+                return self._json({"path": to_stored(root, p), "abs": os.path.abspath(p), "name": os.path.basename(p)})
+            if u == "/api/ref/place":
+                try:
+                    return self._json(ref_place(str(body.get("abs", "")), str(body.get("key", "")), str(body.get("mode", ""))))
+                except SaveError as ex:
+                    return self._err(ex.code, ex.msg)
             if u == "/api/open":
                 p = str(body.get("p", ""))
                 if p not in registered_paths(root):
@@ -2317,21 +3116,47 @@ class Handler(BaseHTTPRequestHandler):
             if u == "/api/import/apply":
                 try:
                     ns = body.get("newSheet") if isinstance(body.get("newSheet"), dict) else None
-                    return self._json(import_apply(root, str(body.get("file", "")), str(body.get("sheet", "")),
-                                                   body.get("entries"), bool(body.get("noKeywords")), ns))
+                    prof, rel = split_ns(str(body.get("file", "")))
+                    sheet = str(body.get("sheet", ""))
+                    wr = prof["root"]
+                    if prof["shared"]:
+                        if ns:
+                            raise SaveError(403, MSG_RO_ADD)
+                        wr, rel, _own = _add_target(str(body.get("file", "")), sheet)
+                    r = import_apply(wr, rel, sheet, body.get("entries"), bool(body.get("noKeywords")), ns)
+                    r["key"] = ns_join(prof, r["key"])
+                    return self._json(r)
                 except SaveError as ex:
                     return self._err(ex.code, ex.msg)
             if u == "/api/library/pick":
-                r = pick_dialog("folder", root)
+                start = str(body.get("init") or "").strip().strip('"')
+                start = os.path.abspath(os.path.expanduser(start)) if start else ""
+                while start and not os.path.isdir(start):             # 없는 경로면 가장 가까운 위쪽 폴더에서 시작
+                    up = os.path.dirname(start)
+                    start = up if up != start else ""
+                r = pick_dialog("folder", start or root, str(body.get("title") or "")[:60])
                 return self._json(r)
             if u == "/api/library/set":
-                p = os.path.abspath(str(body.get("path", "")).strip().strip('"'))
-                if not os.path.isdir(p):
-                    return self._err(404, "폴더를 찾을 수 없습니다")
-                cfg = load_config()
-                cfg["library"] = p
-                save_config(cfg)
-                return self._json({"ok": True})
+                try:
+                    return self._json(profile_update(MAIN_ID, path=str(body.get("path", ""))))
+                except SaveError as ex:
+                    return self._err(ex.code, ex.msg)
+            if u in ("/api/backup/set", "/api/setup/done"):
+                try:
+                    if u.endswith("/set"):
+                        return self._json(backup_set(body.get("path"), bool(body.get("moveOld"))))
+                    return self._json(setup_done())
+                except SaveError as ex:
+                    return self._err(ex.code, ex.msg)
+            if u in ("/api/profile/add", "/api/profile/update", "/api/profile/remove"):
+                try:
+                    if u.endswith("/add"):
+                        return self._json(profile_add(body.get("name"), body.get("path"), bool(body.get("shared")), body.get("store")))
+                    if u.endswith("/update"):
+                        return self._json(profile_update(str(body.get("id", "")), body.get("name"), body.get("path")))
+                    return self._json(profile_remove(str(body.get("id", ""))))
+                except SaveError as ex:
+                    return self._err(ex.code, ex.msg)
             if u == "/api/quit":
                 self._json({"ok": True})
                 threading.Thread(target=STATE["server"].shutdown, daemon=True).start()
@@ -2384,7 +3209,8 @@ def main():
     print("=" * 56)
     print(" 영상 타임라인 매니저 실행 중")
     print(" 주소: %s  (이 컴퓨터에서만 접속됩니다)" % url)
-    print(" 라이브러리 폴더: %s" % library_root())
+    for p in get_profiles():
+        print(" %s: %s%s" % (p["name"], p["root"], "  (공유받은 폴더, 읽기 전용)" if p["shared"] else ""))
     print(" 종료: 화면의 [종료] 버튼 또는 이 창에서 Ctrl+C")
     print("=" * 56)
     threading.Thread(target=watchdog, daemon=True).start()
